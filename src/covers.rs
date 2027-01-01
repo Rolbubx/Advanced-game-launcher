@@ -211,6 +211,25 @@ fn parse_assets(body: &serde_json::Value) -> (Option<String>, Option<String>) {
     (url("library_capsule"), url("library_hero"))
 }
 
+/// The store's raw description of a game. Blocks on the network.
+pub fn store_details(app_id: u64) -> Result<Vec<u8>, String> {
+    let request = agent()
+        .get("https://store.steampowered.com/api/appdetails")
+        .query("appids", app_id.to_string())
+        .query("l", "english")
+        .query("cc", "us");
+    fetch(request)
+}
+
+/// The Steam game whose cover was chosen for this entry, if any.
+pub fn app_id(root: &Path, id: u64) -> Option<u64> {
+    std::fs::read_to_string(game_dir(root, id).join("steam-app"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Downloads a Steam game's poster and banner. Blocks on the network.
 pub fn download(root: &Path, id: u64, app_id: u64) -> Result<(), String> {
     let agent = agent();
@@ -240,6 +259,7 @@ pub fn download(root: &Path, id: u64, app_id: u64) -> Result<(), String> {
     for (shape, bytes) in images {
         write(root, id, &file_name(Source::Steam, shape), &bytes)?;
     }
+    write(root, id, "steam-app", app_id.to_string().as_bytes())?;
     Ok(())
 }
 

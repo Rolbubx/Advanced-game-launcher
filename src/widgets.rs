@@ -10,7 +10,7 @@ use crate::library::{Game, last_played_label, playtime_label};
 use crate::theme::{self, Icon, display, regular, semibold};
 
 pub enum Action {
-    Select(u64),
+    Open(u64),
     Play(u64),
     ToggleFavorite(u64),
     AskRemove(u64),
@@ -333,14 +333,13 @@ pub fn card(
     }
 
     let response = hand(response);
-    if !clicked_button {
-        if response.double_clicked() {
-            *action = Some(Action::Play(game.id));
-        } else if response.clicked() {
-            *action = Some(Action::Select(game.id));
-        }
+    if !clicked_button && response.clicked() {
+        *action = Some(Action::Open(game.id));
     }
     response.context_menu(|ui| {
+        if ui.button("View details").clicked() {
+            *action = Some(Action::Open(game.id));
+        }
         if ui.button("Play").clicked() {
             *action = Some(Action::Play(game.id));
         }

@@ -4,6 +4,7 @@ A Windows game launcher written in Rust (egui/eframe).
 
 ## Features
 
+- A page per game with its Steam description and system requirements
 - Import all or some of your installed Steam games, with their covers and playtime
 - Add games with the file picker or by dropping an `.exe` onto the window
 - Launch games and track playtime (while the launcher stays open)

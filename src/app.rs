@@ -13,6 +13,7 @@ use crate::art::{Art, Shape};
 use crate::covers;
 use crate::import::{self, ImportDialog};
 use crate::library::{self, Exited, Game, Library, playtime_label};
+use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
 use crate::steam::Installed;
 use crate::theme::{self, Icon, display, regular, semibold};
@@ -94,6 +95,9 @@ pub struct Launcher {
     add: Option<AddDialog>,
     removing: Option<u64>,
     picker: Option<Picker>,
+    /// The game whose page is shown instead of the grid.
+    page: Option<u64>,
+    store: Store,
     import: Option<ImportDialog>,
     /// Covers still being downloaded after an import.
     fetching: Vec<(import::CoverResults, usize)>,
@@ -140,6 +144,12 @@ impl Launcher {
             add: None,
             removing: None,
             picker: None,
+            page: None,
+            store: Store::new(
+                file.as_deref()
+                    .and_then(Path::parent)
+                    .map(|d| d.join("details")),
+            ),
             import: None,
             fetching: Vec::new(),
             error,
@@ -195,6 +205,7 @@ impl Launcher {
         }
         self.save();
         self.view = View::All;
+        self.page = None;
         self.search.clear();
         if let Some(root) = &self.art.root
             && !added.is_empty()
@@ -272,7 +283,10 @@ impl Launcher {
 
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
-            Action::Select(id) => self.selected = Some(id),
+            Action::Open(id) => {
+                self.selected = Some(id);
+                self.page = Some(id);
+            }
             Action::ToggleFavorite(id) => {
                 if let Some(game) = self.library.get_mut(id) {
                     game.favorite = !game.favorite;
@@ -352,6 +366,7 @@ impl Launcher {
             if widgets::nav_item(ui, view.icon(), view.title(), n, active).clicked() {
                 self.view = view;
                 self.selected = None;
+                self.page = None;
             }
         }
 
@@ -429,6 +444,7 @@ impl Launcher {
                 if widgets::shortcut(ui, &game, &art, active).clicked() {
                     self.view = View::All;
                     self.selected = Some(game.id);
+                    self.page = Some(game.id);
                     self.search.clear();
                 }
             }
@@ -479,7 +495,77 @@ impl Launcher {
         });
     }
 
+    fn game_page(&mut self, ui: &mut Ui, game: &Game) {
+        let modal_open = self.add.is_some()
+            || self.removing.is_some()
+            || self.picker.is_some()
+            || self.import.is_some();
+        let escape = !modal_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if ui.button("←  Back").clicked() || escape {
+            self.page = None;
+        }
+        ui.add_space(4.0);
+        self.error_banner(ui);
+
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("page", game.id))
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                let margin = Margin {
+                    left: 6,
+                    right: 14,
+                    top: 6,
+                    bottom: 16,
+                };
+                Frame::new().inner_margin(margin).show(ui, |ui| {
+                    let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Hero);
+                    let running = self.running.contains(&game.id);
+                    widgets::hero(ui, game, &art, running, &mut action);
+                    ui.add_space(14.0);
+                    let app_id = game.steam_id.or_else(|| {
+                        let root = self.art.root.as_deref()?;
+                        covers::app_id(root, game.id)
+                    });
+                    match app_id {
+                        Some(app_id) => self.store.show(ui, app_id),
+                        None => {
+                            page::note(ui, "No store information for this game yet.");
+                            if ui.button("Find it on Steam…").clicked() {
+                                action = Some(Action::ChooseCover(game.id));
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(action) = action {
+            self.apply(action, ui.ctx());
+        }
+    }
+
+    fn error_banner(&mut self, ui: &mut Ui) {
+        let Some(error) = self.error.clone() else {
+            return;
+        };
+        Frame::new()
+            .fill(theme::DANGER.gamma_multiply(0.15))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(error).color(theme::DANGER));
+                    if ui.button("Dismiss").clicked() {
+                        self.error = None;
+                    }
+                });
+            });
+    }
+
     fn content(&mut self, ui: &mut Ui) {
+        if let Some(game) = self.page.and_then(|id| self.library.get(id)).cloned() {
+            self.game_page(ui, &game);
+            return;
+        }
         let visible = self.visible();
         let featured = self.featured(&visible);
 
@@ -495,20 +581,7 @@ impl Launcher {
         self.header(ui, visible.len());
         ui.add_space(8.0);
 
-        if let Some(error) = self.error.clone() {
-            Frame::new()
-                .fill(theme::DANGER.gamma_multiply(0.15))
-                .corner_radius(10)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(error).color(theme::DANGER));
-                        if ui.button("Dismiss").clicked() {
-                            self.error = None;
-                        }
-                    });
-                });
-        }
+        self.error_banner(ui);
 
         let mut action = None;
         if visible.is_empty() {
@@ -675,6 +748,7 @@ impl Launcher {
                                     .add(dialog.name.trim().to_owned(), path.clone());
                                 self.selected = Some(id);
                                 self.view = View::All;
+                                self.page = None;
                                 self.search.clear();
                                 self.save();
                                 // Ids can be reused: never inherit old pictures.

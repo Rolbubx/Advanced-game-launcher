@@ -4,8 +4,10 @@
 mod app;
 mod art;
 mod covers;
+mod details;
 mod import;
 mod library;
+mod page;
 mod picker;
 mod steam;
 mod theme;
