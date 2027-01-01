@@ -12,6 +12,7 @@ mod import;
 mod library;
 mod page;
 mod picker;
+mod script;
 mod steam;
 mod theme;
 mod widgets;

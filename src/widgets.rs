@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::art::Cover;
-use crate::library::{Collection, Game, last_played_label, playtime_label};
+use crate::library::{Collection, Game, last_played_label};
 use crate::theme::{self, display, regular, semibold};
 
 pub enum Action {
@@ -15,8 +15,9 @@ pub enum Action {
     ToggleFavorite(u64),
     AskRemove(u64),
     ChooseCover(u64),
-    /// File a game in a library, or take it out of any.
-    Move(u64, Option<u64>),
+    /// Add a game to a library, or take it out.
+    ToggleLibrary(u64, u64),
+    Edit(u64),
 }
 
 fn hand(response: Response) -> Response {
@@ -182,7 +183,7 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
     );
 
     let stats = [
-        ("PLAYTIME", playtime_label(game.play_seconds)),
+        ("PLAYTIME", game.playtime_text()),
         ("LAST PLAYED", last_played_label(game.last_played)),
     ];
     for (i, (label, value)) in stats.into_iter().enumerate() {
@@ -292,7 +293,7 @@ pub fn card(
     let (caption, color) = if running {
         ("Running…".to_owned(), theme::ACCENT_HOVER)
     } else {
-        (playtime_label(game.play_seconds), theme::MUTED)
+        (game.playtime_text(), theme::MUTED)
     };
     painter.text(
         pos2(rect.left() + 3.0, rect.top() + cover_h + 10.0),
@@ -348,16 +349,17 @@ pub fn card(
             *action = Some(Action::ChooseCover(game.id));
         }
         if !libraries.is_empty() {
-            ui.menu_button("Move to library", |ui| {
-                let none = std::iter::once((None, "None"));
-                let named = libraries.iter().map(|c| (Some(c.id), c.name.as_str()));
-                for (id, name) in none.chain(named) {
-                    if ui.radio(game.library_id == id, name).clicked() {
-                        *action = Some(Action::Move(game.id, id));
-                        ui.close();
+            ui.menu_button("Libraries", |ui| {
+                for library in libraries {
+                    let mut inside = game.libraries.contains(&library.id);
+                    if ui.checkbox(&mut inside, &library.name).changed() {
+                        *action = Some(Action::ToggleLibrary(game.id, library.id));
                     }
                 }
             });
+        }
+        if game.steam_id.is_none() && ui.button("Edit game…").clicked() {
+            *action = Some(Action::Edit(game.id));
         }
         if ui.button("Remove from launcher").clicked() {
             *action = Some(Action::AskRemove(game.id));

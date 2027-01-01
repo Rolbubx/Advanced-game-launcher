@@ -41,7 +41,7 @@ impl Editor {
             members: library
                 .games
                 .iter()
-                .filter(|g| g.library_id == Some(collection.id))
+                .filter(|g| g.libraries.contains(&collection.id))
                 .map(|g| g.id)
                 .collect(),
         }
@@ -97,7 +97,7 @@ impl Editor {
             }
         });
 
-        ui.label(muted("Games (a game is in one library at a time)").font(semibold(12.0)));
+        ui.label(muted("Games (a game can be in several libraries)").font(semibold(12.0)));
         if library.games.is_empty() {
             ui.label(muted("No games yet. You can add them later."));
         }
@@ -116,12 +116,15 @@ impl Editor {
                         {
                             self.members.insert(game.id);
                         }
-                        let elsewhere = game
-                            .library_id
-                            .filter(|&id| Some(id) != self.id)
-                            .and_then(|id| library.collection(id));
-                        if let Some(other) = elsewhere {
-                            ui.label(muted(&format!("in {}", other.name)).size(11.5));
+                        let others: Vec<_> = game
+                            .libraries
+                            .iter()
+                            .filter(|&&id| Some(id) != self.id)
+                            .filter_map(|&id| library.collection(id))
+                            .map(|c| c.name.as_str())
+                            .collect();
+                        if !others.is_empty() {
+                            ui.label(muted(&format!("also in {}", others.join(", "))).size(11.5));
                         }
                     });
                 }

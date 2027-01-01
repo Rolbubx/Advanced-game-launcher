@@ -17,6 +17,7 @@ use crate::import::{self, ImportDialog};
 use crate::library::{self, Exited, Game, Library, playtime_label};
 use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
+use crate::script::Browser;
 use crate::steam::Installed;
 use crate::theme::{self, display, regular, semibold};
 use crate::widgets::{self, Action, primary_button};
@@ -73,8 +74,14 @@ impl Sort {
 
 #[derive(Default)]
 struct AddDialog {
+    /// The game being edited; `None` when adding one.
+    id: Option<u64>,
+    /// A custom command rather than a program file.
+    custom: bool,
     name: String,
     path: String,
+    command: String,
+    browser: Browser,
 }
 
 impl AddDialog {
@@ -85,6 +92,95 @@ impl AddDialog {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path: path.display().to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn for_game(game: &Game) -> Self {
+        Self {
+            id: Some(game.id),
+            custom: !game.command.is_empty(),
+            name: game.name.clone(),
+            path: game.path.display().to_string(),
+            command: game.command.clone(),
+            browser: Browser::from_key(&game.browser),
+        }
+    }
+
+    fn program(&self) -> PathBuf {
+        PathBuf::from(self.path.trim().trim_matches('"'))
+    }
+
+    fn is_valid(&self) -> bool {
+        let runnable = if self.custom {
+            !self.command.trim().is_empty()
+        } else {
+            self.program().is_file()
+        };
+        runnable && !self.name.trim().is_empty()
+    }
+
+    fn fields(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.custom, false, "Program");
+            ui.selectable_value(&mut self.custom, true, "Web or command");
+        });
+        let muted = |text: &str| RichText::new(text).color(theme::MUTED);
+        if self.custom {
+            ui.label(muted("Command to launch the game"));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.command)
+                    .hint_text("start https://mygame.com")
+                    .font(egui::TextStyle::Monospace)
+                    .margin(Margin::symmetric(10, 8))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                ui.label(muted("Browser for web links"));
+                egui::ComboBox::from_id_salt("browser")
+                    .selected_text(self.browser.label())
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        for browser in Browser::ALL {
+                            ui.selectable_value(&mut self.browser, browser, browser.label());
+                        }
+                    });
+            });
+            ui.label(
+                muted("Commands run as you, like in a terminal. Only paste ones you trust.")
+                    .size(11.5),
+            );
+        } else {
+            ui.label(muted("Executable"));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.path)
+                        .hint_text(r"C:\Games\MyGame\game.exe")
+                        .margin(Margin::symmetric(10, 8))
+                        .desired_width(320.0),
+                );
+                if ui.button("Browse").clicked()
+                    && let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Programs", &["exe"])
+                        .pick_file()
+                {
+                    let picked = Self::for_path(&file);
+                    self.path = picked.path;
+                    if self.name.trim().is_empty() {
+                        self.name = picked.name;
+                    }
+                }
+            });
+        }
+        ui.label(muted("Name"));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.name)
+                .margin(Margin::symmetric(10, 8))
+                .desired_width(f32::INFINITY),
+        );
+        if !self.custom && !self.path.is_empty() && !self.program().is_file() {
+            ui.label(RichText::new("File not found.").color(theme::DANGER));
         }
     }
 }
@@ -106,6 +202,8 @@ pub struct Launcher {
     page: Option<u64>,
     store: Store,
     import: Option<ImportDialog>,
+    /// Where custom commands are written to be run.
+    scripts: PathBuf,
     editor: Option<Editor>,
     deleting_library: Option<u64>,
     /// Covers still being downloaded after an import.
@@ -160,6 +258,10 @@ impl Launcher {
                     .map(|d| d.join("details")),
             ),
             import: None,
+            scripts: file.as_deref().and_then(Path::parent).map_or_else(
+                || std::env::temp_dir().join("AdvancedGameLauncher"),
+                |d| d.join("scripts"),
+            ),
             editor: None,
             deleting_library: None,
             fetching: Vec::new(),
@@ -254,12 +356,52 @@ impl Launcher {
         }
     }
 
+    /// Saves the add or edit dialog.
+    fn submit(&mut self, ctx: &egui::Context, dialog: &AddDialog) {
+        let name = dialog.name.trim().to_owned();
+        let new = dialog.id.is_none();
+        let id = match dialog.id {
+            Some(id) => id,
+            None => self.library.add(name.clone(), PathBuf::new()),
+        };
+        let Some(game) = self.library.get_mut(id) else {
+            return;
+        };
+        game.name = name;
+        if dialog.custom {
+            game.path = PathBuf::new();
+            game.command = dialog.command.trim().to_owned();
+            game.browser = dialog.browser.key().to_owned();
+        } else {
+            game.path = dialog.program();
+            game.command.clear();
+            game.browser.clear();
+        }
+        if new {
+            self.file_in_view(id);
+            self.selected = Some(id);
+            self.leave_filtered_view();
+            self.page = None;
+            self.search.clear();
+        }
+        self.save();
+        // Generated art and titles depend on the name.
+        self.art.forget(id);
+        if new {
+            // Ids can be reused: never inherit old pictures.
+            self.clear_cover(id);
+            if self.art.root.is_some() {
+                self.choose_cover(ctx, id);
+            }
+        }
+    }
+
     /// Puts a new game in the library being looked at, if one is.
     fn file_in_view(&mut self, id: u64) {
         if let View::Library(library) = self.view
             && let Some(game) = self.library.get_mut(id)
         {
-            game.library_id = Some(library);
+            game.libraries.insert(library);
         }
     }
 
@@ -293,7 +435,7 @@ impl Launcher {
                 View::All => true,
                 View::Favorites => g.favorite,
                 View::Recent => g.last_played.is_some(),
-                View::Library(id) => g.library_id == Some(id),
+                View::Library(id) => g.libraries.contains(&id),
             })
             .filter(|g| g.name.to_lowercase().contains(&query))
             .collect();
@@ -336,11 +478,16 @@ impl Launcher {
             }
             Action::AskRemove(id) => self.removing = Some(id),
             Action::ChooseCover(id) => self.choose_cover(ctx, id),
-            Action::Move(id, library) => {
+            Action::ToggleLibrary(id, library) => {
                 if let Some(game) = self.library.get_mut(id) {
-                    game.library_id = library;
+                    if !game.libraries.remove(&library) {
+                        game.libraries.insert(library);
+                    }
                     self.save();
                 }
+            }
+            Action::Edit(id) => {
+                self.add = self.library.get(id).map(AddDialog::for_game);
             }
             Action::Play(id) => {
                 self.selected = Some(id);
@@ -351,7 +498,9 @@ impl Launcher {
                     return;
                 };
                 let ctx = ctx.clone();
-                match library::launch(game, self.done_tx.clone(), move || ctx.request_repaint()) {
+                match library::launch(game, &self.scripts, self.done_tx.clone(), move || {
+                    ctx.request_repaint()
+                }) {
                     Ok(()) => {
                         self.running.push(id);
                         if let Some(game) = self.library.get_mut(id) {
@@ -403,7 +552,7 @@ impl Launcher {
                 View::All => games.count(),
                 View::Favorites => games.filter(|g| g.favorite).count(),
                 View::Recent => games.filter(|g| g.last_played.is_some()).count(),
-                View::Library(id) => games.filter(|g| g.library_id == Some(id)).count(),
+                View::Library(id) => games.filter(|g| g.libraries.contains(&id)).count(),
             }
         };
         let counts = [View::All, View::Favorites, View::Recent].map(|v| (v, count(v)));
@@ -498,7 +647,7 @@ impl Launcher {
         for collection in self.library.collections.clone() {
             let id = collection.id;
             let games = self.library.games.iter();
-            let count = games.filter(|g| g.library_id == Some(id)).count();
+            let count = games.filter(|g| g.libraries.contains(&id)).count();
             let response = widgets::nav_item(
                 ui,
                 icons::library(&collection.icon),
@@ -648,33 +797,20 @@ impl Launcher {
                     let running = self.running.contains(&game.id);
                     widgets::hero(ui, game, &art, running, &mut action);
                     ui.add_space(14.0);
-                    if !self.library.collections.is_empty() {
-                        let current = game
-                            .library_id
-                            .and_then(|id| self.library.collection(id))
-                            .map_or("None", |c| &c.name);
-                        ui.horizontal(|ui| {
-                            page::note(ui, "Library");
-                            egui::ComboBox::from_id_salt("game-library")
-                                .selected_text(current)
-                                .show_ui(ui, |ui| {
-                                    let none = std::iter::once((None, "None"));
-                                    let named = self
-                                        .library
-                                        .collections
-                                        .iter()
-                                        .map(|c| (Some(c.id), c.name.as_str()));
-                                    for (id, name) in none.chain(named) {
-                                        if ui
-                                            .selectable_label(game.library_id == id, name)
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Move(game.id, id));
-                                        }
-                                    }
-                                });
-                        });
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.library.collections.is_empty() {
+                            page::note(ui, "Libraries");
+                            for c in &self.library.collections {
+                                let inside = game.libraries.contains(&c.id);
+                                if ui.selectable_label(inside, &c.name).clicked() {
+                                    action = Some(Action::ToggleLibrary(game.id, c.id));
+                                }
+                            }
+                        }
+                        if game.steam_id.is_none() && ui.button("Edit game…").clicked() {
+                            action = Some(Action::Edit(game.id));
+                        }
+                    });
                     let app_id = game.steam_id.or_else(|| {
                         let root = self.art.root.as_deref()?;
                         covers::app_id(root, game.id)
@@ -868,58 +1004,17 @@ impl Launcher {
                 .frame(dialog_frame)
                 .show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.label(RichText::new("Add a game").font(display(20.0)));
-                    ui.label(RichText::new("Executable").color(theme::MUTED));
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.path)
-                                .hint_text(r"C:\Games\MyGame\game.exe")
-                                .margin(Margin::symmetric(10, 8))
-                                .desired_width(320.0),
-                        );
-                        if ui.button("Browse").clicked()
-                            && let Some(file) = rfd::FileDialog::new()
-                                .add_filter("Programs", &["exe"])
-                                .pick_file()
-                        {
-                            let picked = AddDialog::for_path(&file);
-                            dialog.path = picked.path;
-                            if dialog.name.trim().is_empty() {
-                                dialog.name = picked.name;
-                            }
-                        }
-                    });
-                    ui.label(RichText::new("Name").color(theme::MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dialog.name)
-                            .margin(Margin::symmetric(10, 8))
-                            .desired_width(f32::INFINITY),
-                    );
-                    let path = PathBuf::from(dialog.path.trim().trim_matches('"'));
-                    let valid = !dialog.name.trim().is_empty() && path.is_file();
-                    if !dialog.path.is_empty() && !path.is_file() {
-                        ui.label(RichText::new("File not found.").color(theme::DANGER));
-                    }
+                    let (title, button) = match dialog.id {
+                        Some(_) => ("Edit game", "Save"),
+                        None => ("Add a game", "Add game"),
+                    };
+                    ui.label(RichText::new(title).font(display(20.0)));
+                    dialog.fields(ui);
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(valid, |ui| {
-                            if primary_button(ui, icons::ADD, "Add game", vec2(140.0, 38.0))
-                                .clicked()
-                            {
-                                let id = self
-                                    .library
-                                    .add(dialog.name.trim().to_owned(), path.clone());
-                                self.file_in_view(id);
-                                self.selected = Some(id);
-                                self.leave_filtered_view();
-                                self.page = None;
-                                self.search.clear();
-                                self.save();
-                                // Ids can be reused: never inherit old pictures.
-                                self.clear_cover(id);
-                                if self.art.root.is_some() {
-                                    self.choose_cover(ui.ctx(), id);
-                                }
+                        ui.add_enabled_ui(dialog.is_valid(), |ui| {
+                            if primary_button(ui, icons::ADD, button, vec2(140.0, 38.0)).clicked() {
+                                self.submit(ui.ctx(), &dialog);
                                 keep = false;
                             }
                         });

@@ -4,7 +4,8 @@ A Windows game launcher written in Rust (egui/eframe).
 
 ## Features
 
-- Your own libraries, each with a name and an icon, listed in the sidebar
+- Your own libraries, each with a name and an icon; a game can be in several
+- Custom games: launch a web page in the browser you choose, or run your own commands
 - A page per game with its Steam description and system requirements
 - Import all or some of your installed Steam games, with their covers and playtime
 - Add games with the file picker or by dropping an `.exe` onto the window
@@ -15,6 +16,16 @@ A Windows game launcher written in Rust (egui/eframe).
 Adding a game searches Steam for its name; that sends the name to Steam. Pictures are kept next to the library, in `covers\`.
 
 `--demo` opens the app with made-up games and saves nothing. The library lives in `%APPDATA%\AdvancedGameLauncher\library.db`.
+
+## Custom games
+
+In "Add game", pick "Web or command" and type what should run, for example:
+
+```
+start https://mygame.com
+```
+
+A single web link opens in the browser you picked (default, Chrome, Edge, Firefox or Brave). Several lines are run as a batch file, where web-link lines also use that browser. Commands run with your own rights, so only paste ones you trust. Playtime is not counted for web links, or for commands that return before the game closes.
 
 ## Build
 

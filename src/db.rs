@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::library::{Collection, Game, Library};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS libraries (
@@ -22,7 +22,13 @@ const SCHEMA: &str = "
         favorite     INTEGER NOT NULL,
         play_seconds INTEGER NOT NULL,
         last_played  INTEGER,
-        library_id   INTEGER REFERENCES libraries(id) ON DELETE SET NULL
+        command      TEXT NOT NULL,
+        browser      TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS game_libraries (
+        game_id    INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+        library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+        PRIMARY KEY (game_id, library_id)
     );
 ";
 
@@ -43,9 +49,10 @@ pub fn load(file: &Path) -> Result<Option<Library>> {
         return Ok(None);
     }
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
-    match version(&db)? {
+    let format = version(&db)?;
+    match format {
         0 => return Ok(None),
-        VERSION => {}
+        1..=VERSION => {}
         other => {
             return Err(format!(
                 "it was written by a newer version (format {other})"
@@ -67,11 +74,18 @@ pub fn load(file: &Path) -> Result<Option<Library>> {
                 .collect()
         })
         .map_err(text)?;
-    let games = db
-        .prepare(
-            "SELECT id, name, path, steam_id, favorite, play_seconds, last_played, library_id
-             FROM games ORDER BY id",
-        )
+    // Format 1 had one library per game and no custom commands.
+    let custom = if format == 1 {
+        "'', ''"
+    } else {
+        "command, browser"
+    };
+    let sql = format!(
+        "SELECT id, name, path, steam_id, favorite, play_seconds, last_played, {custom}
+         FROM games ORDER BY id"
+    );
+    let mut games: Vec<Game> = db
+        .prepare(&sql)
         .and_then(|mut query| {
             query
                 .query_map([], |row| {
@@ -83,12 +97,33 @@ pub fn load(file: &Path) -> Result<Option<Library>> {
                         favorite: row.get(4)?,
                         play_seconds: row.get(5)?,
                         last_played: row.get(6)?,
-                        library_id: row.get(7)?,
+                        command: row.get(7)?,
+                        browser: row.get(8)?,
+                        libraries: Default::default(),
                     })
                 })?
                 .collect()
         })
         .map_err(text)?;
+
+    let sql = if format == 1 {
+        "SELECT id, library_id FROM games WHERE library_id IS NOT NULL"
+    } else {
+        "SELECT game_id, library_id FROM game_libraries"
+    };
+    let filed: Vec<(u64, u64)> = db
+        .prepare(sql)
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(text)?;
+    for (game, library) in filed {
+        if let Some(game) = games.iter_mut().find(|g| g.id == game) {
+            game.libraries.insert(library);
+        }
+    }
     Ok(Some(Library { games, collections }))
 }
 
@@ -104,8 +139,13 @@ pub fn save(file: &Path, library: &Library) -> Result<()> {
     let write = |db: &mut Connection| -> rusqlite::Result<()> {
         db.execute_batch("PRAGMA foreign_keys = ON")?;
         let tx = db.transaction()?;
+        // Rebuilt every time, which also upgrades older formats.
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS game_libraries;
+             DROP TABLE IF EXISTS games;
+             DROP TABLE IF EXISTS libraries;",
+        )?;
         tx.execute_batch(SCHEMA)?;
-        tx.execute_batch("DELETE FROM games; DELETE FROM libraries;")?;
         for c in &library.collections {
             tx.execute(
                 "INSERT INTO libraries (id, name, icon) VALUES (?1, ?2, ?3)",
@@ -114,7 +154,7 @@ pub fn save(file: &Path, library: &Library) -> Result<()> {
         }
         for g in &library.games {
             tx.execute(
-                "INSERT INTO games VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO games VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     g.id,
                     g.name,
@@ -123,9 +163,19 @@ pub fn save(file: &Path, library: &Library) -> Result<()> {
                     g.favorite,
                     g.play_seconds,
                     g.last_played,
-                    g.library_id,
+                    g.command,
+                    g.browser,
                 ],
             )?;
+            // A library that no longer exists is simply dropped.
+            for id in &g.libraries {
+                if library.collection(*id).is_some() {
+                    tx.execute(
+                        "INSERT INTO game_libraries VALUES (?1, ?2)",
+                        params![g.id, id],
+                    )?;
+                }
+            }
         }
         tx.pragma_update(None, "user_version", VERSION)?;
         tx.commit()

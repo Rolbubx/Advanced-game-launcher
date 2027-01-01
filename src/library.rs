@@ -1,14 +1,15 @@
 //! Game list: data model, persistence and process launching.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::mpsc::Sender;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::db;
+use crate::script::{self, Browser, Started};
 
 use crate::steam::{self, Installed};
 
@@ -28,9 +29,15 @@ pub struct Game {
     /// Unix timestamp of the last launch.
     #[serde(default)]
     pub last_played: Option<u64>,
-    /// The library this game is filed in, if any.
+    /// The libraries this game is filed in.
     #[serde(default)]
-    pub library_id: Option<u64>,
+    pub libraries: BTreeSet<u64>,
+    /// For custom games: the command to run instead of `path`.
+    #[serde(default)]
+    pub command: String,
+    /// For custom games: the browser web addresses open in (`Browser::key`).
+    #[serde(default)]
+    pub browser: String,
 }
 
 /// A library the user made: a named, separate shelf of games.
@@ -48,6 +55,21 @@ pub struct Library {
     pub games: Vec<Game>,
     #[serde(skip)]
     pub collections: Vec<Collection>,
+}
+
+impl Game {
+    /// A custom game that only opens a web page, whose playtime is unknown.
+    pub fn is_web(&self) -> bool {
+        !self.command.contains('\n') && script::web_address(&self.command).is_some()
+    }
+
+    pub fn playtime_text(&self) -> String {
+        if self.is_web() && self.play_seconds == 0 {
+            "Web game".into()
+        } else {
+            playtime_label(self.play_seconds)
+        }
+    }
 }
 
 /// Sent once a launched game's process exits.
@@ -103,9 +125,9 @@ impl Library {
     pub fn set_members(&mut self, id: u64, members: &HashSet<u64>) {
         for game in &mut self.games {
             if members.contains(&game.id) {
-                game.library_id = Some(id);
-            } else if game.library_id == Some(id) {
-                game.library_id = None;
+                game.libraries.insert(id);
+            } else {
+                game.libraries.remove(&id);
             }
         }
     }
@@ -126,7 +148,9 @@ impl Library {
             favorite: false,
             play_seconds: 0,
             last_played: None,
-            library_id: None,
+            libraries: BTreeSet::new(),
+            command: String::new(),
+            browser: String::new(),
         });
         id
     }
@@ -166,6 +190,7 @@ pub fn now() -> u64 {
 /// Starts the game and reports back on `done` when its process ends.
 pub fn launch(
     game: &Game,
+    scripts: &Path,
     done: Sender<Exited>,
     wake: impl Fn() + Send + 'static,
 ) -> std::io::Result<()> {
@@ -180,11 +205,28 @@ pub fn launch(
         });
         return Ok(());
     }
+    if !game.command.is_empty() {
+        let browser = Browser::from_key(&game.browser);
+        match script::start(&game.command, browser, scripts, id)? {
+            Started::Script(child) => track(child, id, done, wake),
+            Started::Web(mut child) => {
+                // Only reap it: closing the browser is not closing the game.
+                std::thread::spawn(move || child.wait());
+                let _ = done.send(Exited { id, seconds: 0 });
+            }
+        }
+        return Ok(());
+    }
     let mut command = Command::new(&game.path);
     if let Some(dir) = game.path.parent().filter(|d| !d.as_os_str().is_empty()) {
         command.current_dir(dir);
     }
-    let mut child = command.spawn()?;
+    track(command.spawn()?, id, done, wake);
+    Ok(())
+}
+
+/// Reports how long `child` ran once it ends.
+fn track(mut child: Child, id: u64, done: Sender<Exited>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let started = Instant::now();
         let _ = child.wait();
@@ -194,7 +236,6 @@ pub fn launch(
         });
         wake();
     });
-    Ok(())
 }
 
 pub fn playtime_label(seconds: u64) -> String {
@@ -247,14 +288,30 @@ mod tests {
         let mut loaded = Library::load(&file).unwrap();
         assert_eq!(loaded.games.len(), 1);
         assert_eq!(loaded.get(b).unwrap().name, "B's \"game\"");
-        assert_eq!(loaded.get(b).unwrap().library_id, Some(shelf));
+        assert_eq!(loaded.get(b).unwrap().libraries, BTreeSet::from([shelf]));
         assert_eq!(loaded.collections, lib.collections);
 
+        let second = loaded.put_collection(None, "Web".into(), "globe".into());
+        loaded.set_members(second, &HashSet::from([b]));
+        let game = loaded.get_mut(b).unwrap();
+        game.command = "start https://mygame.com".into();
+        game.browser = "chrome".into();
+        assert!(game.is_web());
+        loaded.save(&file).unwrap();
+        let mut loaded = Library::load(&file).unwrap();
+        let game = loaded.get(b).unwrap();
+        assert_eq!(game.libraries, BTreeSet::from([shelf, second]));
+        assert_eq!(
+            (game.command.as_str(), game.browser.as_str()),
+            ("start https://mygame.com", "chrome")
+        );
+
         loaded.remove_collection(shelf);
+        loaded.remove_collection(second);
         loaded.save(&file).unwrap();
         let loaded = Library::load(&file).unwrap();
         assert!(loaded.collections.is_empty());
-        assert_eq!(loaded.get(b).unwrap().library_id, None);
+        assert!(loaded.get(b).unwrap().libraries.is_empty());
 
         std::fs::write(&file, b"not a database, but long enough to be checked").unwrap();
         assert!(Library::load(&file).is_err());
@@ -273,6 +330,31 @@ mod tests {
         assert_eq!(Library::load(&db).unwrap().get(3).unwrap().name, "Old");
         std::fs::write(&json, b"changed later").unwrap();
         assert_eq!(Library::load(&db).unwrap().games.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_1_database_is_upgraded() {
+        let dir = temp("v1");
+        let file = dir.join("library.db");
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT, icon TEXT);
+                 CREATE TABLE games (id INTEGER PRIMARY KEY, name TEXT, path TEXT,
+                     steam_id INTEGER, favorite INTEGER, play_seconds INTEGER,
+                     last_played INTEGER, library_id INTEGER);
+                 INSERT INTO libraries VALUES (4, 'Old shelf', 'star');
+                 INSERT INTO games VALUES (1, 'A', 'a.exe', NULL, 1, 9, NULL, 4);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        let library = Library::load(&file).unwrap();
+        assert_eq!(library.get(1).unwrap().libraries, BTreeSet::from([4]));
+        library.save(&file).unwrap();
+        let again = Library::load(&file).unwrap();
+        assert_eq!(again.get(1).unwrap().libraries, BTreeSet::from([4]));
+        assert_eq!(again.get(1).unwrap().play_seconds, 9);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
