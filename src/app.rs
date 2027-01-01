@@ -10,7 +10,9 @@ use eframe::egui::{
 };
 
 use crate::art::{Art, Shape};
+use crate::covers;
 use crate::library::{self, Exited, Game, Library, playtime_label};
+use crate::picker::{Outcome, Picker};
 use crate::theme::{self, Icon, display, regular, semibold};
 use crate::widgets::{self, Action, primary_button};
 
@@ -89,6 +91,7 @@ pub struct Launcher {
     running: Vec<u64>,
     add: Option<AddDialog>,
     removing: Option<u64>,
+    picker: Option<Picker>,
     error: Option<String>,
     done_tx: Sender<Exited>,
     done_rx: Receiver<Exited>,
@@ -118,15 +121,20 @@ impl Launcher {
         };
         Self {
             library,
-            file,
+            file: file.clone(),
             view: View::All,
             sort: Sort::Name,
-            art: Art::default(),
+            art: Art::new(
+                file.as_deref()
+                    .and_then(Path::parent)
+                    .map(|d| d.join("covers")),
+            ),
             search: String::new(),
             selected: None,
             running: Vec::new(),
             add: None,
             removing: None,
+            picker: None,
             error,
             done_tx,
             done_rx,
@@ -139,6 +147,24 @@ impl Launcher {
         {
             self.error = Some(format!("Could not save your library: {e}"));
         }
+    }
+
+    fn choose_cover(&mut self, ctx: &egui::Context, id: u64) {
+        if self.art.root.is_none() {
+            self.error = Some("Covers cannot be changed while nothing is being saved.".into());
+        } else if let Some(game) = self.library.get(id) {
+            self.picker = Some(Picker::new(ctx, id, &game.name));
+        }
+    }
+
+    /// Deletes a game's stored pictures and textures.
+    fn clear_cover(&mut self, id: u64) {
+        if let Some(root) = &self.art.root
+            && let Err(e) = covers::remove(root, id)
+        {
+            self.error = Some(format!("Could not delete the old cover: {e}"));
+        }
+        self.art.forget(id);
     }
 
     /// Ids shown in the current view, in display order.
@@ -190,6 +216,7 @@ impl Launcher {
                 }
             }
             Action::AskRemove(id) => self.removing = Some(id),
+            Action::ChooseCover(id) => self.choose_cover(ctx, id),
             Action::Play(id) => {
                 self.selected = Some(id);
                 if self.running.contains(&id) {
@@ -318,7 +345,7 @@ impl Launcher {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for game in favorites {
-                let art = self.art.texture(ui.ctx(), &game.name, Shape::Card);
+                let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Card);
                 let active = self.selected == Some(game.id);
                 if widgets::shortcut(ui, &game, &art, active).clicked() {
                     self.view = View::All;
@@ -436,7 +463,7 @@ impl Launcher {
         action: &mut Option<Action>,
     ) {
         if let Some(game) = featured {
-            let art = self.art.texture(ui.ctx(), &game.name, Shape::Hero);
+            let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Hero);
             let running = self.running.contains(&game.id);
             widgets::hero(ui, game, &art, running, action);
             ui.add_space(18.0);
@@ -460,10 +487,10 @@ impl Launcher {
             for &id in visible {
                 if let Some(game) = self.library.get(id) {
                     // Only paint posters that are about to be on screen.
-                    let next = Rect::from_min_size(ui.cursor().min, vec2(width, width * 1.4));
+                    let next = Rect::from_min_size(ui.cursor().min, vec2(width, width * 1.6));
                     let art = ui
                         .is_rect_visible(next)
-                        .then(|| self.art.texture(ui.ctx(), &game.name, Shape::Card));
+                        .then(|| self.art.cover(ui.ctx(), id, &game.name, Shape::Card));
                     match art {
                         Some(art) => widgets::card(
                             ui,
@@ -475,7 +502,7 @@ impl Launcher {
                             action,
                         ),
                         None => {
-                            let height = (width * 4.0 / 3.0).floor() + widgets::CARD_CAPTION;
+                            let height = (width * 1.5).floor() + widgets::CARD_CAPTION;
                             ui.allocate_exact_size(vec2(width, height), Sense::hover());
                         }
                     }
@@ -568,6 +595,11 @@ impl Launcher {
                                 self.view = View::All;
                                 self.search.clear();
                                 self.save();
+                                // Ids can be reused: never inherit old pictures.
+                                self.clear_cover(id);
+                                if self.art.root.is_some() {
+                                    self.choose_cover(ui.ctx(), id);
+                                }
                                 keep = false;
                             }
                         });
@@ -578,6 +610,25 @@ impl Launcher {
                 });
             if keep && !modal.should_close() {
                 self.add = Some(dialog);
+            }
+        }
+
+        if let Some(mut picker) = self.picker.take()
+            && let Some(root) = self.art.root.clone()
+        {
+            let mut outcome = Outcome::Open;
+            let modal = egui::Modal::new(egui::Id::unique("cover"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| outcome = picker.show(ui, &root));
+            let dropped =
+                ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+            if let Some(path) = dropped {
+                outcome = picker.use_picture(&root, &path);
+            }
+            match outcome {
+                Outcome::Changed => self.art.forget(picker.id),
+                Outcome::Open if !modal.should_close() => self.picker = Some(picker),
+                Outcome::Open | Outcome::Close => {}
             }
         }
 
@@ -600,6 +651,7 @@ impl Launcher {
                         {
                             self.library.remove(id);
                             self.save();
+                            self.clear_cover(id);
                             close = true;
                         }
                         close |= ui.button("Cancel").clicked();
@@ -622,7 +674,10 @@ impl eframe::App for Launcher {
             }
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
+        // While the cover dialog is open, a dropped file is a picture for it.
+        if self.picker.is_none()
+            && let Some(path) = dropped
+        {
             self.add = Some(AddDialog::for_path(&path));
         }
     }

@@ -3,7 +3,9 @@
 
 mod app;
 mod art;
+mod covers;
 mod library;
+mod picker;
 mod theme;
 mod widgets;
 

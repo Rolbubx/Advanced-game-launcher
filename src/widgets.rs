@@ -2,9 +2,10 @@
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    TextureHandle, Ui, Vec2, pos2, text::LayoutJob, text::TextFormat, vec2,
+    Ui, Vec2, pos2, text::LayoutJob, text::TextFormat, vec2,
 };
 
+use crate::art::Cover;
 use crate::library::{Game, last_played_label, playtime_label};
 use crate::theme::{self, Icon, display, regular, semibold};
 
@@ -13,6 +14,7 @@ pub enum Action {
     Play(u64),
     ToggleFavorite(u64),
     AskRemove(u64),
+    ChooseCover(u64),
 }
 
 fn hand(response: Response) -> Response {
@@ -103,14 +105,14 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, count: usize, active: bool
 }
 
 /// A favorite in the sidebar: thumbnail and name.
-pub fn shortcut(ui: &mut Ui, game: &Game, art: &TextureHandle, active: bool) -> Response {
+pub fn shortcut(ui: &mut Ui, game: &Game, art: &Cover, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let painter = ui.painter();
     if active || response.hovered() {
         painter.rect_filled(rect, 10, theme::SURFACE);
     }
     let thumb = Rect::from_min_size(rect.min + vec2(8.0, 5.0), vec2(21.0, 28.0));
-    theme::image(painter, thumb, art, 5, 0.5);
+    theme::image(painter, thumb, &art.texture, 5, 0.5);
     line(
         painter,
         pos2(thumb.right() + 10.0, rect.center().y - 8.0),
@@ -136,17 +138,11 @@ fn round_button(ui: &mut Ui, id: egui::Id, center: Pos2, icon: Icon, color: Colo
 }
 
 /// Large banner for the featured game.
-pub fn hero(
-    ui: &mut Ui,
-    game: &Game,
-    art: &TextureHandle,
-    running: bool,
-    action: &mut Option<Action>,
-) {
+pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut Option<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 264.0), Sense::hover());
     let painter = ui.painter().clone();
     theme::shadow(&painter, rect, 18, Color32::from_black_alpha(150), 30);
-    theme::image(&painter, rect, art, 18, 0.35);
+    theme::image(&painter, rect, &art.texture, 18, 0.35);
 
     let left = rect.left() + 30.0;
     let kicker = if running {
@@ -244,13 +240,13 @@ pub const CARD_CAPTION: f32 = 30.0;
 pub fn card(
     ui: &mut Ui,
     game: &Game,
-    art: &TextureHandle,
+    art: &Cover,
     width: f32,
     selected: bool,
     running: bool,
     action: &mut Option<Action>,
 ) {
-    let cover_h = (width * 4.0 / 3.0).floor();
+    let cover_h = (width * 1.5).floor();
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, cover_h + CARD_CAPTION), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -265,7 +261,7 @@ pub fn card(
     let painter = ui.painter().clone();
     let shade = Color32::from_black_alpha((90.0 + 90.0 * t) as u8);
     theme::shadow(&painter, cover, 14, shade, (14.0 + 16.0 * t) as u8);
-    theme::image(&painter, cover, art, 14, 0.5);
+    theme::image(&painter, cover, &art.texture, 14, 0.5);
     if selected {
         painter.rect_stroke(
             cover,
@@ -275,16 +271,19 @@ pub fn card(
         );
     }
 
-    // Title, bottom-aligned on the poster, at most two lines.
-    let mut job = LayoutJob::single_section(
-        game.name.clone(),
-        TextFormat::simple(display((width * 0.11).min(21.0)), Color32::WHITE),
-    );
-    job.wrap.max_width = width - 24.0;
-    job.wrap.max_rows = 2;
-    let title = painter.layout_job(job);
-    let pos = pos2(cover.left() + 12.0, cover.bottom() - 12.0 - title.size().y);
-    painter.galley(pos, title, Color32::WHITE);
+    // Title, bottom-aligned on the poster, at most two lines. Steam posters
+    // already show their logo.
+    if !art.has_title {
+        let mut job = LayoutJob::single_section(
+            game.name.clone(),
+            TextFormat::simple(display((width * 0.11).min(21.0)), Color32::WHITE),
+        );
+        job.wrap.max_width = width - 24.0;
+        job.wrap.max_rows = 2;
+        let title = painter.layout_job(job);
+        let pos = pos2(cover.left() + 12.0, cover.bottom() - 12.0 - title.size().y);
+        painter.galley(pos, title, Color32::WHITE);
+    }
 
     let (caption, color) = if running {
         ("Running…".to_owned(), theme::ACCENT_HOVER)
@@ -352,6 +351,9 @@ pub fn card(
         };
         if ui.button(label).clicked() {
             *action = Some(Action::ToggleFavorite(game.id));
+        }
+        if ui.button("Change cover…").clicked() {
+            *action = Some(Action::ChooseCover(game.id));
         }
         if ui.button("Remove from library").clicked() {
             *action = Some(Action::AskRemove(game.id));

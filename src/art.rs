@@ -1,12 +1,15 @@
 //! Procedurally painted cover art, so that every game has a poster of its own.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 
+use crate::covers::{self, Source};
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shape {
-    /// 3:4 poster, darkened at the bottom for the title.
+    /// 2:3 poster, like Steam's, darkened at the bottom for the title.
     Card,
     /// Wide banner, darkened on the left for text.
     Hero,
@@ -15,23 +18,58 @@ pub enum Shape {
 impl Shape {
     pub fn size(self) -> [usize; 2] {
         match self {
-            Self::Card => [360, 480],
+            Self::Card => [360, 540],
             Self::Hero => [1440, 420],
         }
     }
 }
 
-#[derive(Default)]
+/// A texture ready to draw.
+#[derive(Clone)]
+pub struct Cover {
+    pub texture: TextureHandle,
+    /// The picture carries the game's logo, so no title is needed on top.
+    pub has_title: bool,
+}
+
 pub struct Art {
-    cache: HashMap<(String, Shape), TextureHandle>,
+    /// Where downloaded and user pictures live; `None` in demo mode.
+    pub root: Option<PathBuf>,
+    cache: HashMap<(u64, Shape), Cover>,
 }
 
 impl Art {
-    pub fn texture(&mut self, ctx: &Context, name: &str, shape: Shape) -> TextureHandle {
+    pub fn new(root: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// The game's picture, or generated art when it has none that loads.
+    pub fn cover(&mut self, ctx: &Context, id: u64, name: &str, shape: Shape) -> Cover {
+        let root = self.root.as_deref();
         self.cache
-            .entry((name.to_owned(), shape))
-            .or_insert_with(|| ctx.load_texture(name, paint(name, shape), TextureOptions::LINEAR))
+            .entry((id, shape))
+            .or_insert_with(|| {
+                let stored = root
+                    .and_then(|root| covers::find(root, id, shape))
+                    .and_then(|(path, source)| {
+                        let image = covers::load(&path, source, shape).ok()?;
+                        Some((image, source == Source::Steam && shape == Shape::Card))
+                    });
+                let (image, has_title) = stored.unwrap_or_else(|| (paint(name, shape), false));
+                Cover {
+                    texture: ctx.load_texture(name, image, TextureOptions::LINEAR),
+                    has_title,
+                }
+            })
             .clone()
+    }
+
+    /// Drops a game's textures so that they are loaded again.
+    pub fn forget(&mut self, id: u64) {
+        self.cache.retain(|key, _| key.0 != id);
     }
 }
 
@@ -114,6 +152,14 @@ fn hash(name: &str) -> u64 {
     name.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })
+}
+
+/// How much to darken a picture at `(u, v)` so that text on it stays readable.
+pub fn shade(shape: Shape, u: f32, v: f32) -> f32 {
+    match shape {
+        Shape::Card => smooth(0.55, 1.0, v) * 0.85,
+        Shape::Hero => (1.0 - smooth(0.0, 0.68, u)) * 0.78 + smooth(0.6, 1.0, v) * 0.3,
+    }
 }
 
 /// Pseudo-random value in `0..1` for an integer cell.
@@ -305,10 +351,7 @@ fn paint(name: &str, shape: Shape) -> ColorImage {
                 _ => scene.waves(x, y),
             };
             let (u, v) = (column as f32 / width as f32, y);
-            let shade = match shape {
-                Shape::Card => smooth(0.52, 1.0, v) * 0.85,
-                Shape::Hero => (1.0 - smooth(0.0, 0.68, u)) * 0.78 + smooth(0.6, 1.0, v) * 0.3,
-            };
+            let shade = shade(shape, u, v);
             // Film grain hides banding in the gradients.
             let grain = (random(column as i32, row as i32, 1) - 0.5) * 0.035;
             color = mix(color, [0.02, 0.02, 0.05], shade).map(|c| (c + grain).clamp(0.0, 1.0));
@@ -326,7 +369,7 @@ mod tests {
     #[test]
     fn art_is_stable_and_distinct() {
         let a = paint("Alpha", Shape::Card);
-        assert_eq!(a.pixels().len(), 360 * 480);
+        assert_eq!(a.pixels().len(), 360 * 540);
         assert_eq!(a.pixels(), paint("Alpha", Shape::Card).pixels());
         assert_ne!(a.pixels(), paint("Beta", Shape::Card).pixels());
     }

@@ -7,7 +7,9 @@ A Windows game launcher written in Rust (egui/eframe).
 - Add games with the file picker or by dropping an `.exe` onto the window
 - Launch games and track playtime (while the launcher stays open)
 - Favorites, recently played, search and sorting
-- Generated poster art for every game
+- Cover art from Steam (right-click a game, then "Change cover"), or your own image; generated art otherwise
+
+Adding a game searches Steam for its name; that sends the name to Steam. Pictures are kept next to the library, in `covers\\`.
 
 `--demo` opens the app with made-up games and saves nothing. The library lives in `%APPDATA%\AdvancedGameLauncher\library.json`.
 
