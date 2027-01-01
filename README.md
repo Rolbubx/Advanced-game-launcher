@@ -27,6 +27,10 @@ start https://mygame.com
 
 A single web link opens in the browser you picked (default, Chrome, Edge, Firefox or Brave). Several lines are run as a batch file, where web-link lines also use that browser. Commands run with your own rights, so only paste ones you trust. Playtime is not counted for web links, or for commands that return before the game closes.
 
+## CI and releases
+
+Every push is checked, tested and built on Windows by GitHub Actions; the `.exe` is attached to the run as an artifact. Pushing a tag such as `v0.1.0` also publishes it as a GitHub release.
+
 ## Build
 
 On Windows:
