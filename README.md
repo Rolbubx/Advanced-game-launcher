@@ -4,6 +4,7 @@ A Windows game launcher written in Rust (egui/eframe).
 
 ## Features
 
+- Adds itself to the Start menu on first launch, and to the desktop if you like
 - Your own libraries, each with a name and an icon; a game can be in several
 - Custom games: launch a web page in the browser you choose, or run your own commands
 - A page per game with its Steam description and system requirements

@@ -18,6 +18,7 @@ use crate::library::{self, Exited, Game, Library, playtime_label};
 use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
 use crate::script::Browser;
+use crate::shortcuts;
 use crate::steam::Installed;
 use crate::theme::{self, display, regular, semibold};
 use crate::widgets::{self, Action, primary_button};
@@ -202,6 +203,9 @@ pub struct Launcher {
     page: Option<u64>,
     store: Store,
     import: Option<ImportDialog>,
+    /// Set while the first-start desktop question is open; the file that
+    /// records the answer.
+    welcome: Option<PathBuf>,
     /// Where custom commands are written to be run.
     scripts: PathBuf,
     editor: Option<Editor>,
@@ -235,7 +239,7 @@ impl Launcher {
                 None => (Library::default(), None),
             }
         };
-        Self {
+        let mut launcher = Self {
             library,
             file: file.clone(),
             view: View::All,
@@ -258,6 +262,7 @@ impl Launcher {
                     .map(|d| d.join("details")),
             ),
             import: None,
+            welcome: None,
             scripts: file.as_deref().and_then(Path::parent).map_or_else(
                 || std::env::temp_dir().join("AdvancedGameLauncher"),
                 |d| d.join("scripts"),
@@ -268,6 +273,23 @@ impl Launcher {
             error,
             done_tx,
             done_rx,
+        };
+        launcher.add_shortcuts();
+        launcher
+    }
+
+    fn add_shortcuts(&mut self) {
+        let Some(dir) = self.file.as_deref().and_then(Path::parent) else {
+            return;
+        };
+        let marker = dir.join("shortcuts-offered");
+        let first = std::fs::create_dir_all(dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| shortcuts::on_start(&marker));
+        match first {
+            Ok(true) => self.welcome = Some(marker),
+            Ok(false) => {}
+            Err(e) => self.error = Some(format!("Could not add to the Start menu: {e}")),
         }
     }
 
@@ -772,6 +794,7 @@ impl Launcher {
             || self.removing.is_some()
             || self.picker.is_some()
             || self.import.is_some()
+            || self.welcome.is_some()
             || self.editor.is_some()
             || self.deleting_library.is_some();
         let escape = !modal_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -997,6 +1020,34 @@ impl Launcher {
             .stroke(Stroke::new(1.0, theme::SURFACE_HOVER))
             .corner_radius(16)
             .inner_margin(24);
+
+        if let Some(marker) = self.welcome.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("welcome"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(RichText::new("Welcome!").font(display(20.0)));
+                    ui.label("The launcher is now in your Start menu.");
+                    ui.label("Do you want a shortcut on the desktop too?");
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let size = vec2(170.0, 38.0);
+                        if primary_button(ui, icons::ADD, "Add to desktop", size).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No thanks").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            if let Some(add_to_desktop) = answer {
+                self.welcome = None;
+                if let Err(e) = shortcuts::finish(&marker, add_to_desktop) {
+                    self.error = Some(format!("Could not create the desktop shortcut: {e}"));
+                }
+            }
+        }
 
         if let Some(mut dialog) = self.add.take() {
             let mut keep = true;

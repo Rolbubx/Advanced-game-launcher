@@ -13,6 +13,7 @@ mod library;
 mod page;
 mod picker;
 mod script;
+mod shortcuts;
 mod steam;
 mod theme;
 mod widgets;

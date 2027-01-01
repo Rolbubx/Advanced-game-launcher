@@ -17,4 +17,5 @@ ureq = { version = "3", features = ["platform-verifier"] }
 opt-level = 1
 
 [target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
 winreg = "0.56.0"
