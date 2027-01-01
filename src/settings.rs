@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::achievements::Unlocked;
 use crate::page::{note, panel};
 use crate::theme;
 use crate::{shortcuts, update};
@@ -19,6 +20,8 @@ pub struct Settings {
     pub controller: bool,
     /// The id the next added game gets.
     pub next_id: u64,
+    /// Not a preference, but kept here to travel with the library.
+    pub achievements: Unlocked,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             check_updates: true,
             controller: true,
             next_id: 1,
+            achievements: Unlocked::new(),
         }
     }
 }

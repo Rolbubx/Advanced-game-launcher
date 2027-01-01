@@ -317,8 +317,14 @@ pub fn now() -> u64 {
 
 /// The local calendar day of a Unix timestamp.
 pub fn day_of(timestamp: u64) -> NaiveDate {
-    let utc = DateTime::from_timestamp(timestamp as i64, 0).unwrap_or_default();
-    utc.with_timezone(&Local).date_naive()
+    local(timestamp).date_naive()
+}
+
+/// A Unix timestamp on the user's clock.
+pub fn local(timestamp: u64) -> DateTime<Local> {
+    DateTime::from_timestamp(timestamp.cast_signed(), 0)
+        .unwrap_or_default()
+        .with_timezone(&Local)
 }
 
 /// Blocks until a game has closed and returns its playtime.

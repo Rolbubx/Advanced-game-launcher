@@ -1,6 +1,7 @@
 // Hide the console window behind the app in Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod achievements;
 mod app;
 mod art;
 mod backup;

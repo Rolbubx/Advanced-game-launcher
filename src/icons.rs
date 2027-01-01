@@ -5,6 +5,7 @@ pub const FAVORITES: char = '\u{e0f2}';
 pub const RECENT: char = '\u{e087}';
 pub const HIDDEN: char = '\u{e0bb}';
 pub const STATS: char = '\u{e2a3}';
+pub const ACHIEVEMENTS: char = '\u{e373}';
 pub const SETTINGS: char = '\u{e154}';
 pub const SEARCH: char = '\u{e151}';
 pub const ADD: char = '\u{e13d}';

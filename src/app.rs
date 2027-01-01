@@ -11,6 +11,7 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::achievements::{self, Achievement};
 use crate::art::{Art, Shape};
 use crate::collections::{self, Editor};
 use crate::covers;
@@ -42,6 +43,7 @@ enum View {
     Library(u64),
     Hidden,
     Stats,
+    Achievements,
     Settings,
 }
 
@@ -55,6 +57,7 @@ impl View {
             Self::Recent => "Recently played",
             Self::Hidden => "Hidden",
             Self::Stats => "Statistics",
+            Self::Achievements => "Achievements",
             Self::Settings => "Settings",
         }
     }
@@ -66,6 +69,7 @@ impl View {
             Self::Recent => icons::RECENT,
             Self::Hidden => icons::HIDDEN,
             Self::Stats => icons::STATS,
+            Self::Achievements => icons::ACHIEVEMENTS,
             Self::Settings => icons::SETTINGS,
             Self::Library(_) => icons::library("folder"),
         }
@@ -80,7 +84,7 @@ impl View {
             Self::Favorites => game.favorite,
             Self::Recent => game.last_played.is_some(),
             Self::Library(id) => game.libraries.contains(&id),
-            Self::Stats | Self::Settings => false,
+            Self::Stats | Self::Achievements | Self::Settings => false,
         }
     }
 }
@@ -372,6 +376,9 @@ pub struct Launcher {
     controller: Option<Receiver<Nav>>,
     /// A short message that goes away by itself.
     notice: Option<(String, Instant)>,
+    /// Achievements to announce, and since when they are on screen.
+    earned: Vec<&'static Achievement>,
+    earned_shown: Option<Instant>,
     /// Covers still being downloaded after an import.
     fetching: Vec<(import::CoverResults, usize)>,
     error: Option<String>,
@@ -458,12 +465,19 @@ impl Launcher {
                 .map(|dir| instance::listen(dir, ctx.clone())),
             controller: gamepad::listen(ctx.clone()),
             notice: None,
+            earned: Vec::new(),
+            earned_shown: None,
             fetching: Vec::new(),
             error,
             done_tx,
             done_rx,
         };
         launcher.add_shortcuts();
+        // Also covers what was done before there were achievements.
+        launcher.celebrate();
+        if !launcher.earned.is_empty() {
+            launcher.store_library();
+        }
         if !demo {
             update::clean_up();
             if launcher.library.settings.check_updates {
@@ -622,6 +636,20 @@ impl Launcher {
     }
 
     fn save(&mut self) {
+        self.celebrate();
+        self.store_library();
+    }
+
+    /// Unlocks the achievements that were just earned.
+    fn celebrate(&mut self) {
+        let earned = achievements::unlock(&mut self.library);
+        if !earned.is_empty() {
+            self.earned.extend(earned);
+            self.earned_shown = None;
+        }
+    }
+
+    fn store_library(&mut self) {
         self.unsaved = false;
         if let Some(file) = &self.file
             && let Err(e) = self.library.save(file)
@@ -991,6 +1019,7 @@ impl Launcher {
             View::Recent,
             View::Hidden,
             View::Stats,
+            View::Achievements,
         ] {
             let n = self
                 .library
@@ -1001,7 +1030,7 @@ impl Launcher {
             if view == View::Hidden && n == 0 {
                 continue;
             }
-            let n = (view != View::Stats).then_some(n);
+            let n = (!matches!(view, View::Stats | View::Achievements)).then_some(n);
             let active = self.view == view;
             if widgets::nav_item(ui, view.icon(), view.title(), n, active).clicked() {
                 self.show_view(view);
@@ -1422,7 +1451,7 @@ impl Launcher {
             self.game_page(ui, &game);
             return;
         }
-        if matches!(self.view, View::Stats | View::Settings) {
+        if matches!(self.view, View::Stats | View::Achievements | View::Settings) {
             self.plain_page(ui);
             return;
         }
@@ -1467,7 +1496,7 @@ impl Launcher {
         }
     }
 
-    /// The statistics and settings pages.
+    /// The pages that list no games.
     fn plain_page(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(self.view.title()).font(display(28.0)));
         ui.add_space(8.0);
@@ -1487,6 +1516,10 @@ impl Launcher {
                         if let Some(id) = stats::show(ui, &self.library) {
                             self.page = Some(id);
                         }
+                        return;
+                    }
+                    if self.view == View::Achievements {
+                        achievements::show(ui, &self.library);
                         return;
                     }
                     let settings = &mut self.library.settings;
@@ -1575,7 +1608,7 @@ impl Launcher {
                 View::Favorites => "Your favorites",
                 View::Recent => "Play history",
                 View::Hidden => "Hidden games",
-                View::Library(_) | View::Stats | View::Settings => "Games",
+                View::Library(_) | View::Stats | View::Achievements | View::Settings => "Games",
             })
             .font(semibold(16.0)),
         );
@@ -1636,7 +1669,9 @@ impl Launcher {
                 View::Favorites => ("No favorites yet", "Click the heart on a game."),
                 View::Recent => ("Nothing played yet", "Games you launch show up here."),
                 View::Library(_) => ("This library is empty", "Pick the games it should hold."),
-                View::Hidden | View::Stats | View::Settings => ("Nothing here", ""),
+                View::Hidden | View::Stats | View::Achievements | View::Settings => {
+                    ("Nothing here", "")
+                }
             }
         };
         ui.vertical_centered(|ui| {
@@ -1998,6 +2033,36 @@ impl Launcher {
             });
         ctx.request_repaint_after(left);
     }
+
+    /// Shows what was earned, once the user is looking.
+    fn announce(&mut self, ctx: &egui::Context) {
+        const SHOWN: Duration = Duration::from_secs(6);
+        if self.earned.is_empty() {
+            return;
+        }
+        if self.earned_shown.is_none() && !ctx.input(|i| i.focused) {
+            return;
+        }
+        let since = *self.earned_shown.get_or_insert_with(Instant::now);
+        let Some(left) = SHOWN.checked_sub(since.elapsed()) else {
+            self.earned.clear();
+            self.earned_shown = None;
+            return;
+        };
+        egui::Area::new(egui::Id::unique("achievement"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::accent()))
+                    .corner_radius(14)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| achievements::toast(ui, &self.earned));
+            });
+        ctx.request_repaint_after(left);
+    }
 }
 
 impl eframe::App for Launcher {
@@ -2008,7 +2073,8 @@ impl eframe::App for Launcher {
             self.unsaved = true;
         }
         if self.unsaved {
-            self.save();
+            // Achievements wait for the next start, when they can be seen.
+            self.store_library();
         }
     }
 
@@ -2088,6 +2154,7 @@ impl eframe::App for Launcher {
             .show(ui, |ui| self.content(ui));
         self.dialogs(ui.ctx());
         self.notice(ui.ctx());
+        self.announce(ui.ctx());
     }
 }
 
