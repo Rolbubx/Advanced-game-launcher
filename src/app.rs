@@ -28,6 +28,7 @@ use crate::recipe::Recipe;
 use crate::script::Browser;
 use crate::stores::Found;
 use crate::theme::{self, display, regular, semibold};
+use crate::trophies::{self, Trophies};
 use crate::update::{self, Release};
 use crate::widgets::{self, Action, Running, primary_button};
 use crate::{Start, backup, settings, shortcuts, stats, steam};
@@ -342,6 +343,7 @@ pub struct Launcher {
     /// The game whose page is shown instead of the grid.
     page: Option<u64>,
     store: Store,
+    trophies: Trophies,
     import: Option<ImportDialog>,
     update: Update,
     /// Set while the first-start desktop question is open; the file that
@@ -439,6 +441,7 @@ impl Launcher {
                     .and_then(Path::parent)
                     .map(|d| d.join("details")),
             ),
+            trophies: Trophies::new(),
             import: None,
             update: Update::Idle,
             welcome: None,
@@ -1412,6 +1415,9 @@ impl Launcher {
                         let root = self.art.root.as_deref()?;
                         covers::app_id(root, game.id)
                     });
+                    if let Some(app_id) = game.steam_id {
+                        self.trophies.show_game(ui, app_id);
+                    }
                     match app_id {
                         Some(app_id) => self.store.show(ui, app_id),
                         None => {
@@ -1446,7 +1452,23 @@ impl Launcher {
             });
     }
 
+    /// Which Steam achievements are on screen.
+    fn trophies_shown(&self) -> trophies::Shown {
+        if let Some(game) = self.page.and_then(|id| self.library.get(id)) {
+            return game
+                .steam_id
+                .map_or(trophies::Shown::Nothing, trophies::Shown::Game);
+        }
+        if self.view != View::Achievements {
+            return trophies::Shown::Nothing;
+        }
+        let games = self.library.games.iter();
+        trophies::Shown::All(games.filter_map(|g| g.steam_id).collect())
+    }
+
     fn content(&mut self, ui: &mut Ui) {
+        let shown = self.trophies_shown();
+        self.trophies.look_at(ui.ctx(), shown);
         if let Some(game) = self.page.and_then(|id| self.library.get(id)).cloned() {
             self.game_page(ui, &game);
             return;
@@ -1519,6 +1541,9 @@ impl Launcher {
                         return;
                     }
                     if self.view == View::Achievements {
+                        if let Some(id) = self.trophies.show_all(ui, &self.library) {
+                            self.page = Some(id);
+                        }
                         achievements::show(ui, &self.library);
                         return;
                     }
@@ -2089,6 +2114,7 @@ impl eframe::App for Launcher {
                 self.stopping = None;
             }
             self.library.record(exited.id, exited.seconds);
+            self.trophies.refresh();
             self.save();
             if let Some(error) = exited.error {
                 let name = self.library.get(exited.id).map_or("", |g| &g.name);

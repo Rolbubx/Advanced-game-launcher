@@ -14,33 +14,34 @@ pub struct Installed {
     pub last_played: Option<u64>,
 }
 
-/// A node of Valve's text format (`.vdf` and `.acf` files).
-enum Value {
+/// A node of Valve's text format (`.vdf` and `.acf` files), or of its binary
+/// twin, whose numbers are kept as text too.
+pub enum Value {
     Text(String),
     Block(BTreeMap<String, Value>),
 }
 
 impl Value {
     /// Child by key. Keys are matched ignoring case, as Steam varies it.
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Block(map) => map.get(&key.to_ascii_lowercase()),
             Self::Text(_) => None,
         }
     }
 
-    fn text(&self, key: &str) -> Option<&str> {
+    pub fn text(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             Self::Text(text) => Some(text),
             Self::Block(_) => None,
         }
     }
 
-    fn number(&self, key: &str) -> Option<u64> {
+    pub fn number(&self, key: &str) -> Option<u64> {
         self.text(key)?.parse().ok()
     }
 
-    fn entries(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &Value)> {
         match self {
             Self::Block(map) => Some(map.iter()),
             Self::Text(_) => None,
@@ -112,6 +113,52 @@ fn parse(input: &str) -> Value {
         Value::Block(map)
     }
     block(&mut tokens(input).into_iter(), 0)
+}
+
+/// Parses the binary format; `None` if it is damaged.
+pub fn parse_binary(mut bytes: &[u8]) -> Option<Value> {
+    fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = bytes.split_at_checked(count)?;
+        *bytes = rest;
+        Some(taken)
+    }
+    fn string(bytes: &mut &[u8]) -> Option<String> {
+        let end = bytes.iter().position(|&b| b == 0)?;
+        let text = String::from_utf8_lossy(take(bytes, end)?).into_owned();
+        take(bytes, 1)?;
+        Some(text)
+    }
+    fn block(bytes: &mut &[u8], depth: u32) -> Option<Value> {
+        let mut map = BTreeMap::new();
+        // The outermost block may simply stop.
+        while let Some(&[kind]) = take(bytes, 1) {
+            if matches!(kind, 0x08 | 0x0b) {
+                return Some(Value::Block(map));
+            }
+            let key = string(bytes)?.to_ascii_lowercase();
+            let value = match kind {
+                0x00 if depth < 32 => block(bytes, depth + 1)?,
+                0x01 => Value::Text(string(bytes)?),
+                // Whole numbers, pointers and colors.
+                0x02 | 0x04 | 0x06 => {
+                    let number = u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?);
+                    Value::Text(number.to_string())
+                }
+                0x03 => {
+                    let number = f32::from_le_bytes(take(bytes, 4)?.try_into().ok()?);
+                    Value::Text(number.to_string())
+                }
+                0x07 | 0x0a => {
+                    let number = u64::from_le_bytes(take(bytes, 8)?.try_into().ok()?);
+                    Value::Text(number.to_string())
+                }
+                _ => return None,
+            };
+            map.insert(key, value);
+        }
+        (depth == 0).then_some(Value::Block(map))
+    }
+    block(&mut bytes, 0)
 }
 
 fn read(path: &Path) -> Option<Value> {
@@ -217,6 +264,19 @@ fn history(root: &Path) -> BTreeMap<u64, (u64, u64)> {
     history
 }
 
+/// Steam's public account ids count up from here.
+pub const FIRST_ACCOUNT: u64 = 76_561_197_960_265_728;
+
+/// The number Steam's files use for the account that was signed in last.
+pub fn current_account(root: &Path) -> Option<u64> {
+    let file = read(&root.join("config/loginusers.vdf"))?;
+    let (id, _) = file.get("users")?.entries().max_by_key(|(_, user)| {
+        let latest = user.number("MostRecent").unwrap_or(0);
+        (latest, user.number("Timestamp").unwrap_or(0))
+    })?;
+    id.parse::<u64>().ok()?.checked_sub(FIRST_ACCOUNT)
+}
+
 /// Every installed game, sorted by name.
 pub fn installed(root: &Path) -> Vec<Installed> {
     let history = history(root);
@@ -316,8 +376,39 @@ pub fn wait_until_closed(_app_id: u64, _handle: &crate::process::Handle) -> u64 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    fn entry(kind: u8, key: &str, value: &[u8]) -> Vec<u8> {
+        [&[kind], key.as_bytes(), &[0], value].concat()
+    }
+
+    /// Builders for the binary format.
+    pub fn text(key: &str, value: &str) -> Vec<u8> {
+        entry(1, key, &[value.as_bytes(), &[0]].concat())
+    }
+
+    pub fn number(key: &str, value: u32) -> Vec<u8> {
+        entry(2, key, &value.to_le_bytes())
+    }
+
+    pub fn block(key: &str, entries: &[Vec<u8>]) -> Vec<u8> {
+        entry(0, key, &[entries.concat(), vec![8]].concat())
+    }
+
+    #[test]
+    fn binary_files_are_read_or_refused() {
+        let bytes = block("Root", &[text("Name", "é"), number("N", u32::MAX)]);
+        let file = parse_binary(&bytes).unwrap();
+        let root = file.get("root").unwrap();
+        assert_eq!(root.text("name"), Some("é"));
+        assert_eq!(root.number("n"), Some(u64::from(u32::MAX)));
+        for end in 1..bytes.len() {
+            assert!(parse_binary(&bytes[..end]).is_none(), "{end}");
+        }
+        assert!(parse_binary(&b"\0a\0".repeat(100_000)).is_none());
+        assert!(parse_binary(b"\x7fa\0").is_none());
+    }
 
     #[test]
     fn reads_games_from_every_library() {

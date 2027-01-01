@@ -20,6 +20,7 @@ A Windows game launcher written in Rust (egui/eframe).
 - Stop a game that hangs, and desktop shortcuts for single games
 - Statistics: playtime per day and most played games
 - Achievements for playing and for filling your library, with progress bars
+- Steam achievements per game, read from the files Steam keeps on your PC (no key or login; only for games Steam has loaded them for)
 - A page per game with its Steam description, screenshots and system requirements
 - Mouse, keyboard or controller (Settings lists the keys)
 

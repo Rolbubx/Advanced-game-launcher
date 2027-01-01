@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDate, Timelike};
 use eframe::egui::{
-    Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, text::LayoutJob,
-    text::TextFormat, vec2,
+    Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, pos2,
+    text::LayoutJob, text::TextFormat, vec2,
 };
 
 use crate::icons;
@@ -18,6 +18,8 @@ use crate::theme::{self, display, regular, semibold};
 pub type Unlocked = BTreeMap<String, u64>;
 
 const HOUR: u64 = 3600;
+/// Space between cards.
+pub const GAP: f32 = 10.0;
 
 pub struct Achievement {
     /// What gets stored, so never change one.
@@ -193,7 +195,6 @@ pub fn unlock(library: &mut Library) -> Vec<&'static Achievement> {
 }
 
 pub fn show(ui: &mut Ui, library: &Library) {
-    const GAP: f32 = 10.0;
     let facts = Facts::of(library);
     let unlocked = &library.settings.achievements;
     // The latest first, then those still to get.
@@ -203,102 +204,146 @@ pub fn show(ui: &mut Ui, library: &Library) {
         .partition(|a| a.1.is_some());
     earned.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    panel(
-        ui,
-        &format!("{} of {} unlocked", earned.len(), ALL.len()),
-        |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-            bar(ui.painter(), rect, earned.len() as f32 / ALL.len() as f32);
-            note(
-                ui,
-                "Playtime counts once a game is closed. Achievements are yours to keep, even if you remove a game.",
-            );
-        },
-    );
-    let columns = if ui.available_width() < 620.0 { 1 } else { 2 };
-    let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
+    panel(ui, "Launcher achievements", |ui| {
+        note(ui, &format!("{} of {} unlocked", earned.len(), ALL.len()));
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+        bar(ui.painter(), rect, earned.len() as f32 / ALL.len() as f32);
+        note(
+            ui,
+            "Playtime counts once a game is closed. Achievements are yours to keep, even if you remove a game.",
+        );
+    });
     let all: Vec<_> = earned.into_iter().chain(open).collect();
-    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-    for row in all.chunks(columns) {
-        ui.horizontal(|ui| {
-            for (achievement, since) in row {
-                card(ui, width, achievement, *since, &facts);
-            }
-        });
-    }
+    grid(ui, &all, |card, (achievement, since)| {
+        let foot = if since.is_some() {
+            Foot::Unlocked(*since)
+        } else {
+            let done = (achievement.progress)(&facts) as f32 / achievement.goal as f32;
+            Foot::Progress(done, achievement.progress_label(&facts))
+        };
+        card.show(
+            Badge::Symbol(achievement.symbol()),
+            achievement.name,
+            achievement.description,
+            foot,
+        );
+    });
 }
 
-fn card(ui: &mut Ui, width: f32, achievement: &Achievement, since: Option<u64>, facts: &Facts) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 84.0), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    painter.rect_filled(rect, 14, theme::SIDEBAR);
-    let edge = if since.is_some() {
-        theme::accent().gamma_multiply(0.55)
-    } else {
-        theme::LINE
-    };
-    painter.rect_stroke(rect, 14, Stroke::new(1.0, edge), StrokeKind::Inside);
-    badge(
-        &painter,
-        pos2(rect.left() + 42.0, rect.center().y),
-        achievement.symbol(),
-        since.is_some(),
-    );
+/// Lays out a card per item, in two columns if there is room.
+pub fn grid<T>(ui: &mut Ui, items: &[T], mut show: impl FnMut(Card, &T)) {
+    let columns = if ui.available_width() < 620.0 { 1 } else { 2 };
+    let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        for row in items.chunks(columns) {
+            ui.horizontal(|ui| {
+                for item in row {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 84.0), Sense::hover());
+                    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                    show(Card { rect, painter }, item);
+                }
+            });
+        }
+    });
+}
 
-    let left = rect.left() + 80.0;
-    let right = rect.right() - 16.0;
-    let name_color = if since.is_some() {
-        theme::TEXT
-    } else {
-        theme::MUTED
-    };
-    let top = rect.top() + 13.0;
-    line(
-        &painter,
-        pos2(left, top),
-        right,
-        achievement.name,
-        14.0,
-        name_color,
-    );
-    line(
-        &painter,
-        pos2(left, top + 21.0),
-        right,
-        achievement.description,
-        12.5,
-        theme::MUTED,
-    );
-    let foot = top + 50.0;
-    if let Some(since) = since {
-        painter.text(
-            pos2(left, foot),
-            Align2::LEFT_CENTER,
-            library::local(since)
-                .format("Unlocked %b %-d, %Y")
-                .to_string(),
-            regular(11.5),
-            theme::accent_hover(),
-        );
-    } else {
-        let label = painter.text(
-            pos2(right, foot),
-            Align2::RIGHT_CENTER,
-            achievement.progress_label(facts),
-            regular(11.5),
-            theme::MUTED,
-        );
-        let track = Rect::from_min_max(
-            pos2(left, foot - 3.0),
-            pos2(label.left() - 12.0, foot + 3.0),
-        );
-        let done = (achievement.progress)(facts) as f32 / achievement.goal as f32;
-        bar(&painter, track, done);
+pub enum Badge<'a> {
+    Symbol(char),
+    Picture(&'a TextureHandle),
+}
+
+/// The last line of a card.
+pub enum Foot {
+    /// With the time, if that is known.
+    Unlocked(Option<u64>),
+    /// From 0 to 1, and in words.
+    Progress(f32, String),
+    Locked,
+}
+
+/// The place for one achievement.
+pub struct Card {
+    rect: Rect,
+    painter: Painter,
+}
+
+impl Card {
+    pub fn is_visible(&self) -> bool {
+        self.painter.clip_rect().is_positive()
+    }
+
+    pub fn show(self, icon: Badge, name: &str, description: &str, foot: Foot) {
+        if !self.is_visible() {
+            return;
+        }
+        let Self { rect, painter } = self;
+        let earned = matches!(foot, Foot::Unlocked(_));
+        let (edge, name_color) = if earned {
+            (theme::accent().gamma_multiply(0.55), theme::TEXT)
+        } else {
+            (theme::LINE, theme::MUTED)
+        };
+        painter.rect_filled(rect, 14, theme::SIDEBAR);
+        painter.rect_stroke(rect, 14, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let center = pos2(rect.left() + 42.0, rect.center().y);
+        match icon {
+            Badge::Symbol(symbol) => badge(&painter, center, symbol, earned),
+            Badge::Picture(picture) => {
+                let place = Rect::from_center_size(center, vec2(52.0, 52.0));
+                theme::image(&painter, place, picture, 10, 0.5);
+            }
+        }
+
+        let (left, right) = (rect.left() + 80.0, rect.right() - 16.0);
+        let top = rect.top() + 13.0;
+        line(&painter, pos2(left, top), right, name, 14.0, name_color);
+        let below = pos2(left, top + 21.0);
+        line(&painter, below, right, description, 12.5, theme::MUTED);
+        let foot_at = top + 50.0;
+        match foot {
+            Foot::Unlocked(since) => {
+                let text = since.map_or_else(
+                    || "Unlocked".to_owned(),
+                    |s| library::local(s).format("Unlocked %b %-d, %Y").to_string(),
+                );
+                painter.text(
+                    pos2(left, foot_at),
+                    Align2::LEFT_CENTER,
+                    text,
+                    regular(11.5),
+                    theme::accent_hover(),
+                );
+            }
+            Foot::Progress(done, text) => {
+                let label = painter.text(
+                    pos2(right, foot_at),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    regular(11.5),
+                    theme::MUTED,
+                );
+                let track = Rect::from_min_max(
+                    pos2(left, foot_at - 3.0),
+                    pos2(label.left() - 12.0, foot_at + 3.0),
+                );
+                bar(&painter, track, done);
+            }
+            Foot::Locked => {
+                painter.text(
+                    pos2(left, foot_at),
+                    Align2::LEFT_CENTER,
+                    "Locked",
+                    regular(11.5),
+                    theme::MUTED,
+                );
+            }
+        }
     }
 }
 
 /// One line of text that is cut off at `right`.
-fn line(painter: &Painter, at: Pos2, right: f32, text: &str, size: f32, color: Color32) {
+pub fn line(painter: &Painter, at: Pos2, right: f32, text: &str, size: f32, color: Color32) {
     let font = if size > 13.0 {
         semibold(size)
     } else {
@@ -313,7 +358,7 @@ fn line(painter: &Painter, at: Pos2, right: f32, text: &str, size: f32, color: C
 }
 
 /// A bar filled from 0 to 1.
-fn bar(painter: &Painter, track: Rect, part: f32) {
+pub fn bar(painter: &Painter, track: Rect, part: f32) {
     let radius = (track.height() / 2.0) as u8;
     painter.rect_filled(track, radius, theme::SURFACE_HOVER);
     let part = part.clamp(0.0, 1.0);

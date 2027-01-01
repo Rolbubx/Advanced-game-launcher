@@ -27,6 +27,7 @@ mod stats;
 mod steam;
 mod stores;
 mod theme;
+mod trophies;
 mod update;
 mod widgets;
 
