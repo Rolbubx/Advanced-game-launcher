@@ -1,0 +1,159 @@
+//! Game list: data model, persistence and process launching.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Sender;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Game {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub play_seconds: u64,
+    /// Unix timestamp of the last launch.
+    #[serde(default)]
+    pub last_played: Option<u64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Library {
+    pub games: Vec<Game>,
+}
+
+/// Sent once a launched game's process exits.
+pub struct Exited {
+    pub id: u64,
+    pub seconds: u64,
+}
+
+impl Library {
+    pub fn default_path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("AdvancedGameLauncher/library.json"))
+    }
+
+    /// A missing file is an empty library; an unreadable one is an error, so
+    /// that the caller never overwrites it with an empty list.
+    pub fn load(file: &Path) -> Result<Self, String> {
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Write aside then rename, so a crash cannot leave a half-written file.
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, file)
+    }
+
+    pub fn add(&mut self, name: String, path: PathBuf) -> u64 {
+        let id = self.games.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        self.games.push(Game {
+            id,
+            name,
+            path,
+            favorite: false,
+            play_seconds: 0,
+            last_played: None,
+        });
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Game> {
+        self.games.iter().find(|g| g.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Game> {
+        self.games.iter_mut().find(|g| g.id == id)
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.games.retain(|g| g.id != id);
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Starts the game and reports back on `done` when its process ends.
+pub fn launch(
+    game: &Game,
+    done: Sender<Exited>,
+    wake: impl Fn() + Send + 'static,
+) -> std::io::Result<()> {
+    let mut command = Command::new(&game.path);
+    if let Some(dir) = game.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        command.current_dir(dir);
+    }
+    let mut child = command.spawn()?;
+    let id = game.id;
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let _ = child.wait();
+        let _ = done.send(Exited {
+            id,
+            seconds: started.elapsed().as_secs(),
+        });
+        wake();
+    });
+    Ok(())
+}
+
+pub fn playtime_label(seconds: u64) -> String {
+    match seconds {
+        0 => "Never played".into(),
+        1..60 => "Under a minute".into(),
+        60..3600 => format!("{} min", seconds / 60),
+        _ => format!("{:.1} h", seconds as f64 / 3600.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_load_round_trip_and_ids() {
+        let dir = std::env::temp_dir().join(format!("agl-test-{}", std::process::id()));
+        let file = dir.join("library.json");
+        assert!(Library::load(&file).unwrap().games.is_empty());
+
+        let mut lib = Library::default();
+        let a = lib.add("A".into(), "a.exe".into());
+        let b = lib.add("B".into(), "b.exe".into());
+        assert_ne!(a, b);
+        lib.remove(a);
+        lib.save(&file).unwrap();
+        lib.save(&file).unwrap(); // replacing an existing file must work
+
+        let loaded = Library::load(&file).unwrap();
+        assert_eq!(loaded.games.len(), 1);
+        assert_eq!(loaded.get(b).unwrap().name, "B");
+
+        std::fs::write(&file, b"not json").unwrap();
+        assert!(Library::load(&file).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playtime_labels() {
+        assert_eq!(playtime_label(0), "Never played");
+        assert_eq!(playtime_label(59), "Under a minute");
+        assert_eq!(playtime_label(120), "2 min");
+        assert_eq!(playtime_label(5400), "1.5 h");
+    }
+}

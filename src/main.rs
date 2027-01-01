@@ -1,27 +1,23 @@
 // Hide the console window behind the app in Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app;
+mod library;
+mod theme;
+
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let demo = std::env::args().any(|arg| arg == "--demo");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 600.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Advanced Game Launcher",
         options,
-        Box::new(|_cc| Ok(Box::new(Launcher))),
+        Box::new(move |cc| Ok(Box::new(app::Launcher::new(&cc.egui_ctx, demo)))),
     )
-}
-
-struct Launcher;
-
-impl eframe::App for Launcher {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Library");
-            ui.label("No games yet.");
-        });
-    }
 }
