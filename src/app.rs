@@ -11,8 +11,10 @@ use eframe::egui::{
 
 use crate::art::{Art, Shape};
 use crate::covers;
+use crate::import::{self, ImportDialog};
 use crate::library::{self, Exited, Game, Library, playtime_label};
 use crate::picker::{Outcome, Picker};
+use crate::steam::Installed;
 use crate::theme::{self, Icon, display, regular, semibold};
 use crate::widgets::{self, Action, primary_button};
 
@@ -92,6 +94,9 @@ pub struct Launcher {
     add: Option<AddDialog>,
     removing: Option<u64>,
     picker: Option<Picker>,
+    import: Option<ImportDialog>,
+    /// Covers still being downloaded after an import.
+    fetching: Vec<(import::CoverResults, usize)>,
     error: Option<String>,
     done_tx: Sender<Exited>,
     done_rx: Receiver<Exited>,
@@ -135,6 +140,8 @@ impl Launcher {
             add: None,
             removing: None,
             picker: None,
+            import: None,
+            fetching: Vec::new(),
             error,
             done_tx,
             done_rx,
@@ -165,6 +172,63 @@ impl Launcher {
             self.error = Some(format!("Could not delete the old cover: {e}"));
         }
         self.art.forget(id);
+    }
+
+    fn open_import(&mut self) {
+        let known = self
+            .library
+            .games
+            .iter()
+            .filter_map(|g| g.steam_id)
+            .collect();
+        self.import = Some(ImportDialog::new(known));
+    }
+
+    fn import_games(&mut self, ctx: &egui::Context, games: &[Installed]) {
+        let mut added = Vec::new();
+        for game in games {
+            if let Some(id) = self.library.add_steam(game) {
+                // Ids can be reused: never inherit old pictures.
+                self.clear_cover(id);
+                added.push((id, game.app_id));
+            }
+        }
+        self.save();
+        self.view = View::All;
+        self.search.clear();
+        if let Some(root) = &self.art.root
+            && !added.is_empty()
+        {
+            let count = added.len();
+            self.fetching
+                .push((import::fetch_covers(ctx, root.clone(), added), count));
+        }
+    }
+
+    fn receive_covers(&mut self) {
+        let mut finished = Vec::new();
+        for (rx, left) in &mut self.fetching {
+            while let Ok(result) = rx.try_recv() {
+                *left = left.saturating_sub(1);
+                finished.push(result);
+            }
+        }
+        self.fetching.retain(|(_, left)| *left > 0);
+        for (id, result) in finished {
+            if self.library.get(id).is_none() {
+                // Removed while its cover was on the way.
+                self.clear_cover(id);
+                continue;
+            }
+            match result {
+                Ok(()) => self.art.forget(id),
+                Err(e) => {
+                    self.error = Some(format!(
+                        "Some covers could not be downloaded ({e}). Right-click a game to retry."
+                    ));
+                }
+            }
+        }
     }
 
     /// Ids shown in the current view, in display order.
@@ -296,6 +360,21 @@ impl Launcher {
             ui.add_space(4.0);
             if primary_button(ui, Icon::Plus, "Add game", vec2(width, 44.0)).clicked() {
                 self.add = Some(AddDialog::default());
+            }
+            let import = egui::Button::new("Import from Steam");
+            if ui.add_sized(vec2(width, 40.0), import).clicked() {
+                self.open_import();
+            }
+            let left: usize = self.fetching.iter().map(|f| f.1).sum();
+            if left > 0 {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Getting covers, {left} left"))
+                            .font(regular(12.0))
+                            .color(theme::MUTED),
+                    );
+                });
             }
             let total: u64 = self.library.games.iter().map(|g| g.play_seconds).sum();
             if total > 0 {
@@ -533,6 +612,9 @@ impl Launcher {
                 if primary_button(ui, Icon::Plus, "Add game", vec2(160.0, 44.0)).clicked() {
                     self.add = Some(AddDialog::default());
                 }
+                if ui.button("Import from Steam").clicked() {
+                    self.open_import();
+                }
             }
         });
     }
@@ -613,6 +695,18 @@ impl Launcher {
             }
         }
 
+        if let Some(mut dialog) = self.import.take() {
+            let mut outcome = import::Outcome::Open;
+            let modal = egui::Modal::new(egui::Id::unique("import"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| outcome = dialog.show(ui));
+            match outcome {
+                import::Outcome::Import(games) => self.import_games(ctx, &games),
+                import::Outcome::Open if !modal.should_close() => self.import = Some(dialog),
+                import::Outcome::Open | import::Outcome::Close => {}
+            }
+        }
+
         if let Some(mut picker) = self.picker.take()
             && let Some(root) = self.art.root.clone()
         {
@@ -673,6 +767,7 @@ impl eframe::App for Launcher {
                 self.save();
             }
         }
+        self.receive_covers();
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         // While the cover dialog is open, a dropped file is a picture for it.
         if self.picker.is_none()

@@ -7,11 +7,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::steam::{self, Installed};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Game {
     pub id: u64,
     pub name: String,
+    /// The program to run; empty for Steam games.
     pub path: PathBuf,
+    /// Set for games imported from Steam, which are started through it.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     #[serde(default)]
     pub favorite: bool,
     #[serde(default)]
@@ -63,11 +69,25 @@ impl Library {
             id,
             name,
             path,
+            steam_id: None,
             favorite: false,
             play_seconds: 0,
             last_played: None,
         });
         id
+    }
+
+    /// Adds a Steam game, unless it is already there.
+    pub fn add_steam(&mut self, game: &Installed) -> Option<u64> {
+        if self.games.iter().any(|g| g.steam_id == Some(game.app_id)) {
+            return None;
+        }
+        let id = self.add(game.name.clone(), PathBuf::new());
+        let added = self.get_mut(id)?;
+        added.steam_id = Some(game.app_id);
+        added.play_seconds = game.play_seconds;
+        added.last_played = game.last_played;
+        Some(id)
     }
 
     pub fn get(&self, id: u64) -> Option<&Game> {
@@ -95,12 +115,22 @@ pub fn launch(
     done: Sender<Exited>,
     wake: impl Fn() + Send + 'static,
 ) -> std::io::Result<()> {
+    let id = game.id;
+    if let Some(app_id) = game.steam_id {
+        let mut opener = steam::start(app_id)?;
+        std::thread::spawn(move || {
+            let _ = opener.wait();
+            let seconds = steam::wait_until_closed(app_id);
+            let _ = done.send(Exited { id, seconds });
+            wake();
+        });
+        return Ok(());
+    }
     let mut command = Command::new(&game.path);
     if let Some(dir) = game.path.parent().filter(|d| !d.as_os_str().is_empty()) {
         command.current_dir(dir);
     }
     let mut child = command.spawn()?;
-    let id = game.id;
     std::thread::spawn(move || {
         let started = Instant::now();
         let _ = child.wait();
@@ -154,6 +184,17 @@ mod tests {
         let loaded = Library::load(&file).unwrap();
         assert_eq!(loaded.games.len(), 1);
         assert_eq!(loaded.get(b).unwrap().name, "B");
+
+        let mut lib = Library::default();
+        let installed = Installed {
+            app_id: 620,
+            name: "Portal 2".into(),
+            play_seconds: 60,
+            last_played: None,
+        };
+        let id = lib.add_steam(&installed).unwrap();
+        assert!(lib.add_steam(&installed).is_none());
+        assert_eq!(lib.get(id).unwrap().steam_id, Some(620));
 
         std::fs::write(&file, b"not json").unwrap();
         assert!(Library::load(&file).is_err());
