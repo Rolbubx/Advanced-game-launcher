@@ -20,6 +20,8 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -27,12 +29,13 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check that the tag matches the version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Read the version
+        id: version
         shell: bash
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version' | tr -d '\r')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
@@ -46,22 +49,34 @@ jobs:
           path: target/release/advanced-game-launcher.exe
           if-no-files-found: error
 
+  # A new version number on the default branch is released by itself.
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: advanced-game-launcher-windows
       - name: Create the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          # The release already exists if the tag was made on the GitHub website.
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
-          gh release upload "$GITHUB_REF_NAME" advanced-game-launcher.exe --repo "$GITHUB_REPOSITORY" --clobber
+          exe=advanced-game-launcher.exe
+          if [ "$GITHUB_REF_TYPE" = tag ] && gh release view "$TAG" >/dev/null 2>&1; then
+            # Made on the GitHub website: only the program is missing.
+            gh release upload "$TAG" "$exe" --clobber
+          elif [ "$GITHUB_REF_TYPE" = branch ] && gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released."
+          else
+            # Becomes public only once the program is uploaded.
+            gh release create "$TAG" "$exe" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi

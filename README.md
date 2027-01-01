@@ -68,7 +68,7 @@ Answers are inserted as plain text. Values from the list may only contain letter
 
 ## CI and releases
 
-Every push is checked, tested and built on Windows by GitHub Actions; the `.exe` is attached to the run as an artifact. To publish a release, set `version` in `Cargo.toml`, commit, then push a matching tag such as `v0.2.0`. Installed copies with an older version offer to update the next time they start.
+Every push is checked, tested and built on Windows by GitHub Actions; the `.exe` is attached to the run as an artifact. To publish a release, raise `version` in `Cargo.toml` and push it to the default branch: once every check passes, GitHub creates the tag and the release. Pushes that keep the version number publish nothing. Pushing a matching tag such as `v0.3.0` works too. Installed copies with an older version offer to update the next time they start.
 
 ## Build
 
