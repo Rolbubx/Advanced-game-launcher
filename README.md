@@ -9,6 +9,7 @@ A Windows game launcher written in Rust (egui/eframe).
 - Import installed games from Steam, Epic Games and GOG, with covers; Steam playtime comes along
 - Add any program, with launch options and "run as administrator", or drop its `.exe` onto the window
 - Custom games: launch a web page in the browser you choose, or run your own commands
+- Search and play: a game that asks a question, shows a list and plays the entry you pick (see below)
 - Your own libraries, each with a name and an icon; a game can be in several
 - Favorites, play status (want to play, playing, completed, dropped), notes and hidden games
 - Search, sorting and filtering by status
@@ -44,6 +45,26 @@ start https://mygame.com
 ```
 
 A single web link opens in the browser you picked (default, Chrome, Edge, Firefox or Brave). Several lines are run as a batch file, where web-link lines also use that browser. Commands run with your own rights, so only paste ones you trust. Playtime is not counted for web links, or for commands that return before the game closes.
+
+### Search and play
+
+For platforms that hold many games, pick "Search and play" and describe what to ask, how to get a list and what to run:
+
+```
+game_name: My platform
+game_question: string, game_name, Which game?
+
+return_list: a command that prints a JSON list
+
+on_list_play_click: start "" "platform://play/#set-variable:id#"
+```
+
+- `game_question` is `string` or `number`, a variable name and, if you like, the text to show. Repeat the line to ask more.
+- `return_list` prints a JSON list of objects within 30 seconds. `name` (or `title`) becomes the heading and the other fields are shown below it, except ids.
+- `#set-variable:NAME#` stands for an answer or, in `on_list_play_click`, for a field of the clicked entry.
+- Commands can continue on the following lines.
+
+Answers are inserted as plain text. Values from the list may only contain letters, digits, spaces and `-_.,:/?=+@~`; anything else is refused, so that a result cannot smuggle in a command. Lines that only open a web address are exempt, as they never reach a command interpreter.
 
 ## CI and releases
 

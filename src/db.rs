@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::library::{Collection, Game, Library, Session, Status};
 use crate::settings::Settings;
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS libraries (
@@ -31,7 +31,8 @@ const SCHEMA: &str = "
         hidden       INTEGER NOT NULL,
         notes        TEXT NOT NULL,
         store        TEXT NOT NULL,
-        uri          TEXT NOT NULL
+        uri          TEXT NOT NULL,
+        recipe       TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS sessions (
         game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
@@ -93,9 +94,10 @@ pub fn load(file: &Path) -> Result<Option<Library>> {
         .map_err(text)?;
     // Format 1 had one library per game and no custom commands.
     let custom = match format {
-        1 => "'', '', '', 0, '', 0, '', '', ''",
-        2 => "command, browser, '', 0, '', 0, '', '', ''",
-        _ => "command, browser, args, admin, status, hidden, notes, store, uri",
+        1 => "'', '', '', 0, '', 0, '', '', '', ''",
+        2 => "command, browser, '', 0, '', 0, '', '', '', ''",
+        3 => "command, browser, args, admin, status, hidden, notes, store, uri, ''",
+        _ => "command, browser, args, admin, status, hidden, notes, store, uri, recipe",
     };
     let sql = format!(
         "SELECT id, name, path, steam_id, favorite, play_seconds, last_played, {custom}
@@ -123,6 +125,7 @@ pub fn load(file: &Path) -> Result<Option<Library>> {
                         notes: row.get(13)?,
                         store: row.get(14)?,
                         uri: row.get(15)?,
+                        recipe: row.get(16)?,
                         libraries: Default::default(),
                     })
                 })?
@@ -209,7 +212,7 @@ pub fn save(file: &Path, library: &Library) -> Result<()> {
         for g in &library.games {
             tx.execute(
                 "INSERT INTO games VALUES
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     g.id,
                     g.name,
@@ -227,6 +230,7 @@ pub fn save(file: &Path, library: &Library) -> Result<()> {
                     g.notes,
                     g.store,
                     g.uri,
+                    g.recipe,
                 ],
             )?;
             // A library that no longer exists is simply dropped.

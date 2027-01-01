@@ -14,6 +14,7 @@ use eframe::egui::{
 use crate::art::{Art, Shape};
 use crate::collections::{self, Editor};
 use crate::covers;
+use crate::finder::{self, Finder};
 use crate::gamepad::{self, Nav};
 use crate::icons;
 use crate::import::{self, ImportDialog};
@@ -22,6 +23,7 @@ use crate::library::{self, Exited, Game, Library, Status};
 use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
 use crate::process::Handle;
+use crate::recipe::Recipe;
 use crate::script::Browser;
 use crate::stores::Found;
 use crate::theme::{self, display, regular, semibold};
@@ -110,15 +112,26 @@ enum Update {
     Installing(Release, Receiver<Result<(), String>>),
 }
 
+/// How a game is started.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Kind {
+    #[default]
+    Program,
+    /// A web page or the user's own command.
+    Command,
+    /// Asks something and plays an entry of a list: see `recipe`.
+    Search,
+}
+
 #[derive(Default)]
 struct AddDialog {
     /// The game being edited; `None` when adding one.
     id: Option<u64>,
-    /// A custom command rather than a program file.
-    custom: bool,
+    kind: Kind,
     name: String,
     path: String,
     command: String,
+    recipe: String,
     browser: Browser,
     args: String,
     admin: bool,
@@ -141,7 +154,14 @@ impl AddDialog {
     fn for_game(game: &Game) -> Self {
         Self {
             id: Some(game.id),
-            custom: !game.command.is_empty(),
+            kind: if !game.recipe.is_empty() {
+                Kind::Search
+            } else if !game.command.is_empty() {
+                Kind::Command
+            } else {
+                Kind::Program
+            },
+            recipe: game.recipe.clone(),
             name: game.name.clone(),
             path: game.path.display().to_string(),
             command: game.command.clone(),
@@ -157,14 +177,24 @@ impl AddDialog {
     }
 
     fn is_valid(&self) -> bool {
-        let runnable = if self.linked {
-            true
-        } else if self.custom {
-            !self.command.trim().is_empty()
-        } else {
-            self.program().is_file()
-        };
-        runnable && !self.name.trim().is_empty()
+        let runnable = self.linked
+            || match self.kind {
+                Kind::Program => self.program().is_file(),
+                Kind::Command => !self.command.trim().is_empty(),
+                Kind::Search => Recipe::parse(&self.recipe).is_ok(),
+            };
+        runnable && !self.final_name().is_empty()
+    }
+
+    /// The typed name, else the one in the recipe.
+    fn final_name(&self) -> String {
+        let typed = self.name.trim();
+        if typed.is_empty() && self.kind == Kind::Search {
+            return Recipe::parse(&self.recipe)
+                .map(|recipe| recipe.name)
+                .unwrap_or_default();
+        }
+        typed.to_owned()
     }
 
     fn fields(&mut self, ui: &mut Ui) {
@@ -177,23 +207,60 @@ impl AddDialog {
             self.launch_fields(ui);
         }
         ui.label(RichText::new("Name").color(theme::MUTED));
+        let hint = if self.name.is_empty() {
+            self.final_name()
+        } else {
+            String::new()
+        };
         ui.add(
             egui::TextEdit::singleline(&mut self.name)
+                .hint_text(hint)
                 .margin(Margin::symmetric(10, 8))
                 .desired_width(f32::INFINITY),
         );
-        if !self.linked && !self.custom && !self.path.is_empty() && !self.program().is_file() {
+        let program = !self.linked && self.kind == Kind::Program;
+        if program && !self.path.is_empty() && !self.program().is_file() {
             ui.label(RichText::new("File not found.").color(theme::DANGER));
         }
     }
 
     fn launch_fields(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.custom, false, "Program");
-            ui.selectable_value(&mut self.custom, true, "Web or command");
+            ui.selectable_value(&mut self.kind, Kind::Program, "Program");
+            ui.selectable_value(&mut self.kind, Kind::Command, "Web or command");
+            ui.selectable_value(&mut self.kind, Kind::Search, "Search and play");
         });
         let muted = |text: &str| RichText::new(text).color(theme::MUTED);
-        if self.custom {
+        if self.kind == Kind::Search {
+            ui.label(muted("What to ask, list and run"));
+            egui::ScrollArea::vertical()
+                .id_salt("recipe")
+                .max_height(230.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.recipe)
+                            .hint_text(
+                                "game_name: My game\n\
+                                 game_question: string, game_name\n\n\
+                                 return_list: a command that prints a JSON list\n\n\
+                                 on_list_play_click: start \"\" \"game://#set-variable:id#\"",
+                            )
+                            .font(egui::TextStyle::Monospace)
+                            .margin(Margin::symmetric(10, 8))
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            if !self.recipe.trim().is_empty()
+                && let Err(e) = Recipe::parse(&self.recipe)
+            {
+                ui.label(RichText::new(format!("Not ready: {e}.")).color(theme::DANGER));
+            }
+            ui.label(
+                muted("Commands run as you, like in a terminal. Only paste ones you trust.")
+                    .size(11.5),
+            );
+        } else if self.kind == Kind::Command {
             ui.label(muted("Command to launch the game"));
             ui.add(
                 egui::TextEdit::multiline(&mut self.command)
@@ -267,6 +334,7 @@ pub struct Launcher {
     add: Option<AddDialog>,
     removing: Option<u64>,
     picker: Option<Picker>,
+    finder: Option<Finder>,
     /// The game whose page is shown instead of the grid.
     page: Option<u64>,
     store: Store,
@@ -357,6 +425,7 @@ impl Launcher {
             add: None,
             removing: None,
             picker: None,
+            finder: None,
             page: None,
             store: Store::new(
                 file.as_deref()
@@ -456,7 +525,11 @@ impl Launcher {
 
     fn update_dialog(&mut self, ctx: &egui::Context, frame: Frame) {
         // One question at a time.
-        if self.welcome.is_some() || self.add.is_some() || self.picker.is_some() {
+        if self.welcome.is_some()
+            || self.add.is_some()
+            || self.picker.is_some()
+            || self.finder.is_some()
+        {
             return;
         }
         let (release, installing) = match &self.update {
@@ -640,7 +713,7 @@ impl Launcher {
 
     /// Saves the add or edit dialog.
     fn submit(&mut self, ctx: &egui::Context, dialog: &AddDialog) {
-        let name = dialog.name.trim().to_owned();
+        let name = dialog.final_name();
         let new = dialog.id.is_none();
         let id = match dialog.id {
             Some(id) => id,
@@ -652,13 +725,22 @@ impl Launcher {
         game.name = name;
         if dialog.linked {
             // Nothing else to change.
-        } else if dialog.custom {
+        } else if dialog.kind == Kind::Search {
+            game.path = PathBuf::new();
+            game.command.clear();
+            game.browser.clear();
+            game.args.clear();
+            game.admin = false;
+            game.recipe = dialog.recipe.trim().to_owned();
+        } else if dialog.kind == Kind::Command {
+            game.recipe.clear();
             game.path = PathBuf::new();
             game.command = dialog.command.trim().to_owned();
             game.browser = dialog.browser.key().to_owned();
             game.args.clear();
             game.admin = false;
         } else {
+            game.recipe.clear();
             game.path = dialog.program();
             game.command.clear();
             game.browser.clear();
@@ -818,29 +900,39 @@ impl Launcher {
                 if self.running(id).is_some() {
                     return;
                 }
-                let Some(game) = self.library.get(id) else {
+                let Some(game) = self.library.get(id).cloned() else {
                     return;
                 };
-                let (ctx, wake) = (ctx.clone(), ctx.clone());
-                match library::launch(game, &self.scripts, self.done_tx.clone(), move || {
-                    ctx.request_repaint()
-                }) {
-                    Ok(handle) => {
-                        self.running.push((id, handle));
-                        if self.library.settings.minimize_on_launch && !game.is_web() {
-                            self.tucked_away = true;
-                            wake.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                        if let Some(game) = self.library.get_mut(id) {
-                            game.last_played = Some(library::now());
-                        }
-                        self.save();
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("Could not start {}: {e}", game.name));
-                    }
+                if game.recipe.is_empty() {
+                    self.launch(&game, ctx);
+                    return;
+                }
+                match Finder::new(ctx, id, &game.name, &game.recipe, &self.scripts) {
+                    Ok(finder) => self.finder = Some(finder),
+                    Err(e) => self.error = Some(format!("{} needs editing: {e}.", game.name)),
                 }
             }
+        }
+    }
+
+    fn launch(&mut self, game: &Game, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        let launched = library::launch(game, &self.scripts, self.done_tx.clone(), move || {
+            wake.request_repaint()
+        });
+        match launched {
+            Ok(handle) => {
+                self.running.push((game.id, handle));
+                if self.library.settings.minimize_on_launch && !game.is_web() {
+                    self.tucked_away = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if let Some(game) = self.library.get_mut(game.id) {
+                    game.last_played = Some(library::now());
+                }
+                self.save();
+            }
+            Err(e) => self.error = Some(format!("Could not start {}: {e}", game.name)),
         }
     }
 
@@ -1115,6 +1207,7 @@ impl Launcher {
         self.add.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
+            || self.finder.is_some()
             || self.import.is_some()
             || self.welcome.is_some()
             || !matches!(self.update, Update::Idle | Update::Checking(..))
@@ -1706,6 +1799,24 @@ impl Launcher {
                 import::Outcome::Import(games) => self.import_games(ctx, &games),
                 import::Outcome::Open if !modal.should_close() => self.import = Some(dialog),
                 import::Outcome::Open | import::Outcome::Close => {}
+            }
+        }
+
+        if let Some(mut finder) = self.finder.take() {
+            let mut outcome = finder::Outcome::Open;
+            let modal = egui::Modal::new(egui::Id::unique("finder"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| outcome = finder.show(ui));
+            match outcome {
+                finder::Outcome::Play(command) => {
+                    if let Some(mut game) = self.library.get(finder.id).cloned() {
+                        // Only for this launch; the stored game keeps its recipe.
+                        game.command = command;
+                        self.launch(&game, ctx);
+                    }
+                }
+                finder::Outcome::Open if !modal.should_close() => self.finder = Some(finder),
+                finder::Outcome::Open | finder::Outcome::Close => {}
             }
         }
 

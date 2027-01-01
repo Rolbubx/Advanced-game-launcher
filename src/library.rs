@@ -89,6 +89,9 @@ pub struct Game {
     /// For custom games: the browser web addresses open in (`Browser::key`).
     #[serde(default)]
     pub browser: String,
+    /// For "search and play" games: what to ask, list and run (`recipe`).
+    #[serde(default)]
+    pub recipe: String,
     /// Arguments for the program at `path`.
     #[serde(default)]
     pub args: String,
@@ -168,7 +171,9 @@ impl Game {
     }
 
     pub fn playtime_text(&self) -> String {
-        if self.is_web() && self.play_seconds == 0 {
+        if !self.recipe.is_empty() && self.play_seconds == 0 {
+            "Search and play".into()
+        } else if self.is_web() && self.play_seconds == 0 {
             "Web game".into()
         } else {
             playtime_label(self.play_seconds)
@@ -488,6 +493,7 @@ mod tests {
         assert!(game.is_web());
         game.args = "-w \"x y\"".into();
         game.admin = true;
+        game.recipe = crate::recipe::EXAMPLE.into();
         game.status = Status::Completed;
         game.hidden = true;
         game.notes = "Line 1\nLine 2".into();
@@ -505,6 +511,7 @@ mod tests {
         );
         assert_eq!(game.args, "-w \"x y\"");
         assert_eq!(game.notes, "Line 1\nLine 2");
+        assert_eq!(game.recipe, crate::recipe::EXAMPLE);
         assert_eq!((game.store.as_str(), game.uri.as_str()), ("gog:1", "x://y"));
         assert!(game.admin && game.hidden && game.status == Status::Completed);
         assert_eq!(loaded.sessions.len(), 1);

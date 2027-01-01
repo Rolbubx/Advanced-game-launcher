@@ -174,6 +174,16 @@ impl Family {
     }
 }
 
+/// Ends `child`, started at Unix time `since`, and everything it started.
+pub fn kill_tree(child: &mut Child, since: u64) {
+    let mut family = Family::new(Some(child.id()), None);
+    // Older processes can look like children when a process id was reused.
+    family.since = since.saturating_sub(1);
+    family.kill();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Blocks until `child`, and whatever it started in `dir`, has closed.
 /// Returns how long the game was open.
 pub fn follow_child(mut child: Child, dir: Option<PathBuf>, handle: &Handle) -> u64 {
