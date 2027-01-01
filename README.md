@@ -6,7 +6,8 @@ A Windows game launcher written in Rust (egui/eframe).
 
 - Add games with the file picker or by dropping an `.exe` onto the window
 - Launch games and track playtime (while the launcher stays open)
-- Favorites, recently played, search
+- Favorites, recently played, search and sorting
+- Generated poster art for every game
 
 `--demo` opens the app with made-up games and saves nothing. The library lives in `%APPDATA%\AdvancedGameLauncher\library.json`.
 
@@ -24,3 +25,5 @@ Cross-compiling from Linux (needs `mingw-w64`):
 rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+
+The bundled Inter font is under the SIL Open Font License (`assets\/fonts\/LICENSE.txt`).

@@ -2,8 +2,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod art;
 mod library;
 mod theme;
+mod widgets;
 
 use eframe::egui;
 
@@ -11,8 +13,8 @@ fn main() -> eframe::Result {
     let demo = std::env::args().any(|arg| arg == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([880.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(

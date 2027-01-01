@@ -1,18 +1,21 @@
 //! Application state and screens.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align, Align2, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2,
+    vec2,
 };
 
+use crate::art::{Art, Shape};
 use crate::library::{self, Exited, Game, Library, playtime_label};
-use crate::theme::{self, bold, regular};
+use crate::theme::{self, Icon, display, regular, semibold};
+use crate::widgets::{self, Action, primary_button};
 
-const MIN_CARD_W: f32 = 150.0;
-const GAP: f32 = 18.0;
+const MIN_CARD_W: f32 = 160.0;
+const GAP: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -29,13 +32,31 @@ impl View {
             Self::Recent => "Recently played",
         }
     }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::All => Icon::Grid,
+            Self::Favorites => Icon::Heart,
+            Self::Recent => Icon::Clock,
+        }
+    }
 }
 
-enum Action {
-    Select(u64),
-    Play(u64),
-    ToggleFavorite(u64),
-    AskRemove(u64),
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    Recent,
+    Playtime,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Recent => "Last played",
+            Self::Playtime => "Most played",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +82,8 @@ pub struct Launcher {
     /// `None` when changes must not be written (demo mode, unreadable file).
     file: Option<PathBuf>,
     view: View,
+    sort: Sort,
+    art: Art,
     search: String,
     selected: Option<u64>,
     running: Vec<u64>,
@@ -97,6 +120,8 @@ impl Launcher {
             library,
             file,
             view: View::All,
+            sort: Sort::Name,
+            art: Art::default(),
             search: String::new(),
             selected: None,
             running: Vec::new(),
@@ -130,9 +155,13 @@ impl Launcher {
             })
             .filter(|g| g.name.to_lowercase().contains(&query))
             .collect();
-        match self.view {
-            View::Recent => games.sort_by_key(|g| std::cmp::Reverse(g.last_played)),
-            _ => games.sort_by_key(|g| g.name.to_lowercase()),
+        games.sort_by_key(|g| g.name.to_lowercase());
+        match (self.view, self.sort) {
+            (View::Recent, _) | (_, Sort::Recent) => {
+                games.sort_by_key(|g| Reverse(g.last_played));
+            }
+            (_, Sort::Playtime) => games.sort_by_key(|g| Reverse(g.play_seconds)),
+            (_, Sort::Name) => {}
         }
         games.iter().map(|g| g.id).collect()
     }
@@ -187,23 +216,35 @@ impl Launcher {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(10), theme::ACCENT);
-            theme::play_triangle(ui.painter(), rect.center(), 15.0, Color32::WHITE);
+            let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+            theme::shadow(
+                ui.painter(),
+                rect,
+                11,
+                theme::ACCENT.gamma_multiply(0.5),
+                20,
+            );
+            ui.painter().rect_filled(rect, 11, theme::ACCENT);
+            theme::icon(
+                ui.painter(),
+                Icon::Play,
+                rect.center() + vec2(1.0, 0.0),
+                15.0,
+                Color32::WHITE,
+            );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("Advanced").font(bold(15.0)));
+                ui.label(RichText::new("Advanced").font(display(16.0)));
                 ui.label(
                     RichText::new("GAME LAUNCHER")
-                        .font(regular(9.5))
+                        .font(semibold(9.0))
                         .color(theme::MUTED),
                 );
             });
         });
-        ui.add_space(22.0);
+        ui.add_space(20.0);
 
         let count = |view: View| {
             let games = self.library.games.iter();
@@ -216,48 +257,142 @@ impl Launcher {
         let counts = [View::All, View::Favorites, View::Recent].map(|v| (v, count(v)));
         ui.spacing_mut().item_spacing.y = 4.0;
         for (view, n) in counts {
-            if nav_item(ui, view.title(), n, self.view == view).clicked() {
+            let active = self.view == view;
+            if widgets::nav_item(ui, view.icon(), view.title(), n, active).clicked() {
                 self.view = view;
                 self.selected = None;
             }
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(6.0);
             let width = ui.available_width();
-            if primary_button(ui, "+  Add game", vec2(width, 42.0)).clicked() {
+            ui.add_space(4.0);
+            if primary_button(ui, Icon::Plus, "Add game", vec2(width, 44.0)).clicked() {
                 self.add = Some(AddDialog::default());
             }
             let total: u64 = self.library.games.iter().map(|g| g.play_seconds).sum();
             if total > 0 {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("Total playtime: {}", playtime_label(total)))
-                        .font(regular(12.0))
-                        .color(theme::MUTED),
+                ui.add_space(10.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 12, theme::SURFACE);
+                painter.text(
+                    rect.min + vec2(14.0, 12.0),
+                    Align2::LEFT_TOP,
+                    "TOTAL PLAYTIME",
+                    semibold(9.5),
+                    theme::MUTED,
                 );
+                painter.text(
+                    rect.min + vec2(14.0, 28.0),
+                    Align2::LEFT_TOP,
+                    playtime_label(total),
+                    display(20.0),
+                    theme::TEXT,
+                );
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| self.shortcuts(ui));
+        });
+    }
+
+    /// Quick access to favorite games, in whatever room the sidebar has left.
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        let mut favorites: Vec<Game> = self
+            .library
+            .games
+            .iter()
+            .filter(|g| g.favorite)
+            .cloned()
+            .collect();
+        if favorites.is_empty() {
+            return;
+        }
+        favorites.sort_by_key(|g| g.name.to_lowercase());
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("PINNED")
+                .font(semibold(9.5))
+                .color(theme::MUTED),
+        );
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for game in favorites {
+                let art = self.art.texture(ui.ctx(), &game.name, Shape::Card);
+                let active = self.selected == Some(game.id);
+                if widgets::shortcut(ui, &game, &art, active).clicked() {
+                    self.view = View::All;
+                    self.selected = Some(game.id);
+                    self.search.clear();
+                }
             }
         });
     }
 
-    fn content(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui, shown: usize) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.view.title()).font(bold(26.0)));
+            ui.label(RichText::new(self.view.title()).font(display(28.0)));
+            ui.label(
+                RichText::new(match shown {
+                    1 => "1 game".to_owned(),
+                    n => format!("{n} games"),
+                })
+                .font(regular(13.0))
+                .color(theme::MUTED),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
+                if self.view != View::Recent {
+                    egui::ComboBox::from_id_salt("sort")
+                        .selected_text(self.sort.label())
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for sort in [Sort::Name, Sort::Recent, Sort::Playtime] {
+                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                            }
+                        });
+                }
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search games…")
-                        .margin(Margin::symmetric(12, 8))
-                        .desired_width(240.0),
+                        .hint_text("Search games")
+                        .margin(Margin {
+                            left: 34,
+                            right: 12,
+                            top: 9,
+                            bottom: 9,
+                        })
+                        .desired_width(220.0),
+                );
+                theme::icon(
+                    ui.painter(),
+                    Icon::Search,
+                    pos2(search.rect.left() + 18.0, search.rect.center().y),
+                    13.0,
+                    theme::MUTED,
                 );
             });
         });
-        ui.add_space(6.0);
+    }
+
+    fn content(&mut self, ui: &mut Ui) {
+        let visible = self.visible();
+        let featured = self.featured(&visible);
+
+        // A wash of light behind the page.
+        let area = ui.max_rect();
+        theme::glow(
+            ui.painter(),
+            pos2(area.right() - area.width() * 0.2, area.top()),
+            area.width() * 0.55,
+            theme::ACCENT.gamma_multiply(0.10),
+        );
+
+        self.header(ui, visible.len());
+        ui.add_space(8.0);
 
         if let Some(error) = self.error.clone() {
             Frame::new()
                 .fill(theme::DANGER.gamma_multiply(0.15))
-                .corner_radius(8)
+                .corner_radius(10)
                 .inner_margin(10)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -269,7 +404,6 @@ impl Launcher {
                 });
         }
 
-        let visible = self.visible();
         let mut action = None;
         if visible.is_empty() {
             self.empty_state(ui);
@@ -277,35 +411,77 @@ impl Launcher {
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    if let Some(game) = self.featured(&visible) {
-                        hero(ui, &game, self.running.contains(&game.id), &mut action);
-                        ui.add_space(14.0);
-                    }
-                    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                    // Stretch the cards so that each row fills the width.
-                    let available = ui.available_width() - 12.0;
-                    let columns = ((available + GAP) / (MIN_CARD_W + GAP)).floor().max(1.0);
-                    let width = ((available - GAP * (columns - 1.0)) / columns).floor();
-                    ui.horizontal_wrapped(|ui| {
-                        for &id in &visible {
-                            if let Some(game) = self.library.get(id) {
-                                card(
-                                    ui,
-                                    game,
-                                    width,
-                                    self.selected == Some(id),
-                                    self.running.contains(&id),
-                                    &mut action,
-                                );
-                            }
-                        }
+                    // Room for shadows and the scroll bar.
+                    let margin = Margin {
+                        left: 6,
+                        right: 14,
+                        top: 6,
+                        bottom: 16,
+                    };
+                    Frame::new().inner_margin(margin).show(ui, |ui| {
+                        self.grid(ui, &visible, featured.as_ref(), &mut action);
                     });
-                    ui.add_space(12.0);
                 });
         }
         if let Some(action) = action {
             self.apply(action, ui.ctx());
         }
+    }
+
+    fn grid(
+        &mut self,
+        ui: &mut Ui,
+        visible: &[u64],
+        featured: Option<&Game>,
+        action: &mut Option<Action>,
+    ) {
+        if let Some(game) = featured {
+            let art = self.art.texture(ui.ctx(), &game.name, Shape::Hero);
+            let running = self.running.contains(&game.id);
+            widgets::hero(ui, game, &art, running, action);
+            ui.add_space(18.0);
+        }
+        ui.label(
+            RichText::new(match self.view {
+                View::All => "All games",
+                View::Favorites => "Your favorites",
+                View::Recent => "Play history",
+            })
+            .font(semibold(16.0)),
+        );
+        ui.add_space(4.0);
+
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        // Stretch the cards so that each row fills the width.
+        let available = ui.available_width();
+        let columns = ((available + GAP) / (MIN_CARD_W + GAP)).floor().max(1.0);
+        let width = ((available - GAP * (columns - 1.0)) / columns).floor();
+        ui.horizontal_wrapped(|ui| {
+            for &id in visible {
+                if let Some(game) = self.library.get(id) {
+                    // Only paint posters that are about to be on screen.
+                    let next = Rect::from_min_size(ui.cursor().min, vec2(width, width * 1.4));
+                    let art = ui
+                        .is_rect_visible(next)
+                        .then(|| self.art.texture(ui.ctx(), &game.name, Shape::Card));
+                    match art {
+                        Some(art) => widgets::card(
+                            ui,
+                            game,
+                            &art,
+                            width,
+                            self.selected == Some(id),
+                            self.running.contains(&id),
+                            action,
+                        ),
+                        None => {
+                            let height = (width * 4.0 / 3.0).floor() + widgets::CARD_CAPTION;
+                            ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn empty_state(&mut self, ui: &mut Ui) {
@@ -323,11 +499,11 @@ impl Launcher {
         };
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.3).max(20.0));
-            ui.label(RichText::new(title).font(bold(20.0)));
+            ui.label(RichText::new(title).font(display(20.0)));
             ui.label(RichText::new(hint).color(theme::MUTED));
             if self.view == View::All && self.search.trim().is_empty() {
                 ui.add_space(8.0);
-                if primary_button(ui, "+  Add game", vec2(160.0, 42.0)).clicked() {
+                if primary_button(ui, Icon::Plus, "Add game", vec2(160.0, 44.0)).clicked() {
                     self.add = Some(AddDialog::default());
                 }
             }
@@ -347,7 +523,7 @@ impl Launcher {
                 .frame(dialog_frame)
                 .show(ctx, |ui| {
                     ui.set_width(420.0);
-                    ui.label(RichText::new("Add a game").font(bold(20.0)));
+                    ui.label(RichText::new("Add a game").font(display(20.0)));
                     ui.label(RichText::new("Executable").color(theme::MUTED));
                     ui.horizontal(|ui| {
                         ui.add(
@@ -382,7 +558,9 @@ impl Launcher {
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(valid, |ui| {
-                            if primary_button(ui, "Add to library", vec2(140.0, 36.0)).clicked() {
+                            if primary_button(ui, Icon::Plus, "Add to library", vec2(160.0, 38.0))
+                                .clicked()
+                            {
                                 let id = self
                                     .library
                                     .add(dialog.name.trim().to_owned(), path.clone());
@@ -410,7 +588,7 @@ impl Launcher {
                 .frame(dialog_frame)
                 .show(ctx, |ui| {
                     ui.set_width(360.0);
-                    ui.label(RichText::new(format!("Remove {name}?")).font(bold(18.0)));
+                    ui.label(RichText::new(format!("Remove {name}?")).font(display(18.0)));
                     ui.label(
                         RichText::new("Its playtime is lost. The game's files stay on disk.")
                             .color(theme::MUTED),
@@ -453,268 +631,19 @@ impl eframe::App for Launcher {
         egui::Panel::left("sidebar")
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(220.0)
+            .exact_size(232.0)
             .frame(Frame::new().fill(theme::SIDEBAR).inner_margin(16))
             .show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(28, 20)),
-            )
+            .frame(Frame::new().fill(theme::BG).inner_margin(Margin {
+                left: 26,
+                right: 14,
+                top: 20,
+                bottom: 0,
+            }))
             .show(ui, |ui| self.content(ui));
         self.dialogs(ui.ctx());
     }
-}
-
-fn nav_item(ui: &mut Ui, label: &str, count: usize, active: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-    let painter = ui.painter();
-    if active {
-        painter.rect_filled(rect, 9, theme::ACCENT.gamma_multiply(0.22));
-        let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 9.0), vec2(3.0, 20.0));
-        painter.rect_filled(bar, 2, theme::ACCENT_HOVER);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 9, theme::SURFACE);
-    }
-    let color = if active { theme::TEXT } else { theme::MUTED };
-    painter.text(
-        rect.left_center() + vec2(14.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        if active { bold(14.0) } else { regular(14.0) },
-        color,
-    );
-    painter.text(
-        rect.right_center() - vec2(12.0, 0.0),
-        Align2::RIGHT_CENTER,
-        count,
-        regular(12.0),
-        theme::MUTED,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn primary_button(ui: &mut Ui, label: &str, size: egui::Vec2) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if !ui.is_enabled() {
-        theme::SURFACE
-    } else if response.hovered() {
-        theme::ACCENT_HOVER
-    } else {
-        theme::ACCENT
-    };
-    ui.painter().rect_filled(rect, 10, fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        bold(14.0),
-        Color32::WHITE,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-/// Large banner for the featured game.
-fn hero(ui: &mut Ui, game: &Game, running: bool, action: &mut Option<Action>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 220.0), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let (light, dark) = theme::cover_colors(&game.name);
-    theme::gradient(
-        &painter,
-        rect,
-        [dark, light.lerp_to_gamma(dark, 0.25), dark, dark],
-    );
-    let orb = pos2(rect.right() - 130.0, rect.top() + 70.0);
-    for radius in [170.0, 115.0, 65.0] {
-        painter.circle_filled(orb, radius, Color32::from_white_alpha(10));
-    }
-    // Round the banner's corners by painting the background over them.
-    painter.rect_stroke(
-        rect.expand(8.0),
-        22,
-        Stroke::new(8.0, theme::BG),
-        StrokeKind::Inside,
-    );
-
-    let left = rect.left() + 28.0;
-    painter.text(
-        pos2(left, rect.top() + 46.0),
-        Align2::LEFT_CENTER,
-        if game.last_played.is_some() {
-            "JUMP BACK IN"
-        } else {
-            "READY TO PLAY"
-        },
-        bold(11.0),
-        Color32::from_white_alpha(170),
-    );
-    let text_painter = painter.with_clip_rect(rect.shrink(20.0));
-    text_painter.text(
-        pos2(left, rect.top() + 88.0),
-        Align2::LEFT_CENTER,
-        &game.name,
-        bold(36.0),
-        Color32::WHITE,
-    );
-    painter.text(
-        pos2(left, rect.top() + 126.0),
-        Align2::LEFT_CENTER,
-        playtime_label(game.play_seconds),
-        regular(14.0),
-        Color32::from_white_alpha(180),
-    );
-
-    let button = Rect::from_min_size(pos2(left, rect.bottom() - 70.0), vec2(150.0, 44.0));
-    let response = ui.interact(button, ui.scope_id().with("hero-play"), Sense::click());
-    let (fill, ink) = if running {
-        (Color32::from_black_alpha(110), Color32::WHITE)
-    } else if response.hovered() {
-        (Color32::WHITE, theme::BG)
-    } else {
-        (Color32::from_white_alpha(230), theme::BG)
-    };
-    painter.rect_filled(button, 12, fill);
-    if running {
-        painter.text(
-            button.center(),
-            Align2::CENTER_CENTER,
-            "Running…",
-            bold(16.0),
-            ink,
-        );
-    } else {
-        theme::play_triangle(&painter, button.center() - vec2(28.0, 0.0), 16.0, ink);
-        painter.text(
-            button.center() + vec2(12.0, 0.0),
-            Align2::CENTER_CENTER,
-            "PLAY",
-            bold(16.0),
-            ink,
-        );
-    }
-    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-        *action = Some(Action::Play(game.id));
-    }
-}
-
-/// A game tile: cover, name and playtime.
-fn card(
-    ui: &mut Ui,
-    game: &Game,
-    width: f32,
-    selected: bool,
-    running: bool,
-    action: &mut Option<Action>,
-) {
-    let cover_h = (width * 4.0 / 3.0).floor();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, cover_h + 44.0), Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let hovered = ui.rect_contains_pointer(rect);
-    let lift = ui.ctx().animate_bool(response.id, hovered) * 5.0;
-    let cover = Rect::from_min_size(rect.min - vec2(0.0, lift), vec2(width, cover_h));
-
-    theme::cover(ui.painter(), cover, &game.name, 46.0);
-    ui.painter().rect_stroke(
-        cover.expand(6.0),
-        16,
-        Stroke::new(6.0, theme::BG),
-        StrokeKind::Inside,
-    );
-    if selected {
-        ui.painter().rect_stroke(
-            cover,
-            10,
-            Stroke::new(2.0, theme::ACCENT_HOVER),
-            StrokeKind::Outside,
-        );
-    }
-
-    let text = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    text.text(
-        pos2(rect.left() + 2.0, rect.top() + cover_h + 14.0),
-        Align2::LEFT_CENTER,
-        &game.name,
-        bold(14.0),
-        theme::TEXT,
-    );
-    text.text(
-        pos2(rect.left() + 2.0, rect.top() + cover_h + 33.0),
-        Align2::LEFT_CENTER,
-        if running {
-            "Running…".to_owned()
-        } else {
-            playtime_label(game.play_seconds)
-        },
-        regular(12.0),
-        if running {
-            theme::ACCENT_HOVER
-        } else {
-            theme::MUTED
-        },
-    );
-
-    // Buttons drawn on top of the cover take the click before the card does.
-    let mut clicked_button = false;
-    if hovered || game.favorite {
-        let center = cover.right_top() + vec2(-21.0, 21.0);
-        let area = Rect::from_center_size(center, vec2(30.0, 30.0));
-        let heart = ui.interact(area, response.id.with("fav"), Sense::click());
-        ui.painter()
-            .circle_filled(center, 15.0, Color32::from_black_alpha(110));
-        let color = if game.favorite {
-            theme::DANGER
-        } else {
-            Color32::WHITE
-        };
-        theme::heart(ui.painter(), center, 16.0, game.favorite, color);
-        if heart.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            *action = Some(Action::ToggleFavorite(game.id));
-            clicked_button = true;
-        }
-    }
-    if hovered && !running {
-        let center = cover.right_bottom() - vec2(28.0, 28.0);
-        let area = Rect::from_center_size(center, vec2(40.0, 40.0));
-        let play = ui.interact(area, response.id.with("play"), Sense::click());
-        let fill = if play.hovered() {
-            theme::ACCENT_HOVER
-        } else {
-            theme::ACCENT
-        };
-        ui.painter().circle_filled(center, 20.0, fill);
-        theme::play_triangle(ui.painter(), center, 16.0, Color32::WHITE);
-        if play.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            *action = Some(Action::Play(game.id));
-            clicked_button = true;
-        }
-    }
-
-    if !clicked_button {
-        if response.double_clicked() {
-            *action = Some(Action::Play(game.id));
-        } else if response.clicked() {
-            *action = Some(Action::Select(game.id));
-        }
-    }
-    response.context_menu(|ui| {
-        if ui.button("Play").clicked() {
-            *action = Some(Action::Play(game.id));
-        }
-        let label = if game.favorite {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        if ui.button(label).clicked() {
-            *action = Some(Action::ToggleFavorite(game.id));
-        }
-        if ui.button("Remove from library").clicked() {
-            *action = Some(Action::AskRemove(game.id));
-        }
-    });
 }
 
 /// Made-up games for `--demo`; nothing is saved.

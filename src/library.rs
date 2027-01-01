@@ -122,6 +122,17 @@ pub fn playtime_label(seconds: u64) -> String {
     }
 }
 
+pub fn last_played_label(last_played: Option<u64>) -> String {
+    let Some(then) = last_played else {
+        return "Never".into();
+    };
+    match now().saturating_sub(then) / 86_400 {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        days => format!("{days} days ago"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +166,8 @@ mod tests {
         assert_eq!(playtime_label(59), "Under a minute");
         assert_eq!(playtime_label(120), "2 min");
         assert_eq!(playtime_label(5400), "1.5 h");
+        assert_eq!(last_played_label(None), "Never");
+        assert_eq!(last_played_label(Some(now())), "Today");
+        assert_eq!(last_played_label(Some(now() - 3 * 86_400)), "3 days ago");
     }
 }
