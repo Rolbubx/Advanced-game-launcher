@@ -7,9 +7,10 @@ use std::sync::mpsc::{Receiver, channel};
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 
 use crate::covers;
+use crate::icons;
 use crate::library::playtime_label;
 use crate::steam::{self, Installed};
-use crate::theme::{self, Icon, display, regular};
+use crate::theme::{self, display, regular};
 use crate::widgets::primary_button;
 
 /// One message per game: its id, and whether its cover arrived.
@@ -137,7 +138,7 @@ impl ImportDialog {
                 n => format!("Import {n} games"),
             };
             ui.add_enabled_ui(count > 0, |ui| {
-                if primary_button(ui, Icon::Plus, &label, vec2(180.0, 38.0)).clicked()
+                if primary_button(ui, icons::IMPORT, &label, vec2(180.0, 38.0)).clicked()
                     && let Some(games) = &self.games
                 {
                     outcome = Outcome::Import(

@@ -1,15 +1,18 @@
 //! Game list: data model, persistence and process launching.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+use crate::db;
 
 use crate::steam::{self, Installed};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Game {
     pub id: u64,
     pub name: String,
@@ -25,11 +28,26 @@ pub struct Game {
     /// Unix timestamp of the last launch.
     #[serde(default)]
     pub last_played: Option<u64>,
+    /// The library this game is filed in, if any.
+    #[serde(default)]
+    pub library_id: Option<u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// A library the user made: a named, separate shelf of games.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collection {
+    pub id: u64,
+    pub name: String,
+    /// A name from `icons::LIBRARY`.
+    pub icon: String,
+}
+
+/// Everything the launcher stores.
+#[derive(Default, Deserialize)]
 pub struct Library {
     pub games: Vec<Game>,
+    #[serde(skip)]
+    pub collections: Vec<Collection>,
 }
 
 /// Sent once a launched game's process exits.
@@ -40,27 +58,62 @@ pub struct Exited {
 
 impl Library {
     pub fn default_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("AdvancedGameLauncher/library.json"))
+        Some(dirs::config_dir()?.join("AdvancedGameLauncher/library.db"))
     }
 
-    /// A missing file is an empty library; an unreadable one is an error, so
-    /// that the caller never overwrites it with an empty list.
+    /// Reads the database. The first time, games are brought over from the
+    /// `library.json` of earlier versions, which is left in place as a backup.
+    /// An unreadable file is an error, so the caller never overwrites it.
     pub fn load(file: &Path) -> Result<Self, String> {
-        match std::fs::read(file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.to_string()),
+        if let Some(library) = db::load(file)? {
+            return Ok(library);
+        }
+        let old = file.with_extension("json");
+        let library = match std::fs::read(&old) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .map_err(|e| format!("{}: {e}", old.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("{}: {e}", old.display())),
+        };
+        library.save(file)?;
+        Ok(library)
+    }
+
+    pub fn save(&self, file: &Path) -> Result<(), String> {
+        db::save(file, self)
+    }
+
+    pub fn collection(&self, id: u64) -> Option<&Collection> {
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    /// Creates a library, or renames the one with this `id`.
+    pub fn put_collection(&mut self, id: Option<u64>, name: String, icon: String) -> u64 {
+        if let Some(existing) = self.collections.iter_mut().find(|c| Some(c.id) == id) {
+            existing.name = name;
+            existing.icon = icon;
+            return existing.id;
+        }
+        let id = self.collections.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.collections.push(Collection { id, name, icon });
+        id
+    }
+
+    /// Makes exactly `members` the games of a library.
+    pub fn set_members(&mut self, id: u64, members: &HashSet<u64>) {
+        for game in &mut self.games {
+            if members.contains(&game.id) {
+                game.library_id = Some(id);
+            } else if game.library_id == Some(id) {
+                game.library_id = None;
+            }
         }
     }
 
-    pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Write aside then rename, so a crash cannot leave a half-written file.
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, file)
+    /// Deletes a library. Its games stay, outside any library.
+    pub fn remove_collection(&mut self, id: u64) {
+        self.set_members(id, &HashSet::new());
+        self.collections.retain(|c| c.id != id);
     }
 
     pub fn add(&mut self, name: String, path: PathBuf) -> u64 {
@@ -73,6 +126,7 @@ impl Library {
             favorite: false,
             play_seconds: 0,
             last_played: None,
+            library_id: None,
         });
         id
     }
@@ -167,24 +221,63 @@ pub fn last_played_label(last_played: Option<u64>) -> String {
 mod tests {
     use super::*;
 
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn save_load_round_trip_and_ids() {
-        let dir = std::env::temp_dir().join(format!("agl-test-{}", std::process::id()));
-        let file = dir.join("library.json");
+    fn database_round_trip() {
+        let dir = temp("db");
+        let file = dir.join("library.db");
         assert!(Library::load(&file).unwrap().games.is_empty());
 
         let mut lib = Library::default();
         let a = lib.add("A".into(), "a.exe".into());
-        let b = lib.add("B".into(), "b.exe".into());
+        let b = lib.add("B's \"game\"".into(), "b.exe".into());
         assert_ne!(a, b);
+        let shelf = lib.put_collection(None, "Co-op".into(), "users".into());
+        lib.set_members(shelf, &HashSet::from([a, b]));
         lib.remove(a);
         lib.save(&file).unwrap();
-        lib.save(&file).unwrap(); // replacing an existing file must work
+        lib.save(&file).unwrap();
 
-        let loaded = Library::load(&file).unwrap();
+        let mut loaded = Library::load(&file).unwrap();
         assert_eq!(loaded.games.len(), 1);
-        assert_eq!(loaded.get(b).unwrap().name, "B");
+        assert_eq!(loaded.get(b).unwrap().name, "B's \"game\"");
+        assert_eq!(loaded.get(b).unwrap().library_id, Some(shelf));
+        assert_eq!(loaded.collections, lib.collections);
 
+        loaded.remove_collection(shelf);
+        loaded.save(&file).unwrap();
+        let loaded = Library::load(&file).unwrap();
+        assert!(loaded.collections.is_empty());
+        assert_eq!(loaded.get(b).unwrap().library_id, None);
+
+        std::fs::write(&file, b"not a database, but long enough to be checked").unwrap();
+        assert!(Library::load(&file).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_json_is_migrated_once() {
+        let dir = temp("migrate");
+        let (db, json) = (dir.join("library.db"), dir.join("library.json"));
+        std::fs::write(
+            &json,
+            br#"{"games":[{"id":3,"name":"Old","path":"o.exe"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(Library::load(&db).unwrap().get(3).unwrap().name, "Old");
+        std::fs::write(&json, b"changed later").unwrap();
+        assert_eq!(Library::load(&db).unwrap().games.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adding_steam_games_twice_is_harmless() {
         let mut lib = Library::default();
         let installed = Installed {
             app_id: 620,
@@ -195,10 +288,6 @@ mod tests {
         let id = lib.add_steam(&installed).unwrap();
         assert!(lib.add_steam(&installed).is_none());
         assert_eq!(lib.get(id).unwrap().steam_id, Some(620));
-
-        std::fs::write(&file, b"not json").unwrap();
-        assert!(Library::load(&file).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

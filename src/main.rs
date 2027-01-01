@@ -3,8 +3,11 @@
 
 mod app;
 mod art;
+mod collections;
 mod covers;
+mod db;
 mod details;
+mod icons;
 mod import;
 mod library;
 mod page;

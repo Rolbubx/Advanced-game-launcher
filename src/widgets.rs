@@ -6,8 +6,8 @@ use eframe::egui::{
 };
 
 use crate::art::Cover;
-use crate::library::{Game, last_played_label, playtime_label};
-use crate::theme::{self, Icon, display, regular, semibold};
+use crate::library::{Collection, Game, last_played_label, playtime_label};
+use crate::theme::{self, display, regular, semibold};
 
 pub enum Action {
     Open(u64),
@@ -15,6 +15,8 @@ pub enum Action {
     ToggleFavorite(u64),
     AskRemove(u64),
     ChooseCover(u64),
+    /// File a game in a library, or take it out of any.
+    Move(u64, Option<u64>),
 }
 
 fn hand(response: Response) -> Response {
@@ -31,7 +33,7 @@ fn line(painter: &Painter, pos: Pos2, text: &str, format: TextFormat, width: f32
     painter.galley(pos, galley, theme::TEXT);
 }
 
-pub fn primary_button(ui: &mut Ui, icon: Icon, label: &str, size: Vec2) -> Response {
+pub fn primary_button(ui: &mut Ui, symbol: char, label: &str, size: Vec2) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let hover = ui
@@ -55,13 +57,19 @@ pub fn primary_button(ui: &mut Ui, icon: Icon, label: &str, size: Vec2) -> Respo
     };
     let galley = painter.layout_no_wrap(label.to_owned(), semibold(14.0), ink);
     let left = rect.center().x - (galley.size().x + 22.0) / 2.0;
-    theme::icon(painter, icon, pos2(left + 6.0, rect.center().y), 13.0, ink);
+    theme::icon(
+        painter,
+        symbol,
+        pos2(left + 6.0, rect.center().y),
+        13.0,
+        ink,
+    );
     let text = pos2(left + 22.0, rect.center().y - galley.size().y / 2.0);
     painter.galley(text, galley, ink);
     hand(response)
 }
 
-pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, count: usize, active: bool) -> Response {
+pub fn nav_item(ui: &mut Ui, symbol: char, label: &str, count: usize, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let hover = ui.ctx().animate_bool(response.id, response.hovered());
     let painter = ui.painter();
@@ -78,7 +86,7 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, count: usize, active: bool
     let tint = if active { theme::ACCENT_HOVER } else { color };
     theme::icon(
         painter,
-        icon,
+        symbol,
         rect.left_center() + vec2(20.0, 0.0),
         15.0,
         tint,
@@ -123,7 +131,7 @@ pub fn shortcut(ui: &mut Ui, game: &Game, art: &Cover, active: bool) -> Response
     hand(response)
 }
 
-fn round_button(ui: &mut Ui, id: egui::Id, center: Pos2, icon: Icon, color: Color32) -> Response {
+fn favorite_button(ui: &mut Ui, id: egui::Id, center: Pos2, favorite: bool) -> Response {
     let area = Rect::from_center_size(center, Vec2::splat(34.0));
     let response = ui.interact(area, id, Sense::click());
     let fill = Color32::from_black_alpha(if response.hovered() { 200 } else { 120 });
@@ -133,7 +141,12 @@ fn round_button(ui: &mut Ui, id: egui::Id, center: Pos2, icon: Icon, color: Colo
         17.0,
         Stroke::new(1.0, Color32::from_white_alpha(35)),
     );
-    theme::icon(ui.painter(), icon, center, 15.0, color);
+    let color = if favorite {
+        theme::DANGER
+    } else {
+        Color32::WHITE
+    };
+    theme::heart(ui.painter(), center, 15.0, favorite, color);
     hand(response)
 }
 
@@ -204,13 +217,7 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
         theme::shadow(&painter, button, 13, light, 26);
         let fill = Color32::from_rgb(225, 227, 240).lerp_to_gamma(Color32::WHITE, hover);
         painter.rect_filled(button, 13, fill);
-        theme::icon(
-            &painter,
-            Icon::Play,
-            button.center() - vec2(30.0, 0.0),
-            14.0,
-            ink,
-        );
+        theme::play_shape(&painter, button.center() - vec2(30.0, 0.0), 14.0, ink);
     }
     painter.text(
         button.center() + vec2(if running { 0.0 } else { 12.0 }, 0.0),
@@ -223,13 +230,8 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
         *action = Some(Action::Play(game.id));
     }
 
-    let (icon, color) = if game.favorite {
-        (Icon::HeartFilled, theme::DANGER)
-    } else {
-        (Icon::Heart, Color32::WHITE)
-    };
     let center = pos2(button.right() + 29.0, button.center().y);
-    if round_button(ui, id.with("favorite"), center, icon, color).clicked() {
+    if favorite_button(ui, id.with("favorite"), center, game.favorite).clicked() {
         *action = Some(Action::ToggleFavorite(game.id));
     }
 }
@@ -237,6 +239,7 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
 pub const CARD_CAPTION: f32 = 30.0;
 
 /// A game poster with its title, and playtime underneath.
+#[expect(clippy::too_many_arguments)]
 pub fn card(
     ui: &mut Ui,
     game: &Game,
@@ -244,6 +247,7 @@ pub fn card(
     width: f32,
     selected: bool,
     running: bool,
+    libraries: &[Collection],
     action: &mut Option<Action>,
 ) {
     let cover_h = (width * 1.5).floor();
@@ -301,13 +305,8 @@ pub fn card(
     // Buttons drawn on top of the poster take the click before the card does.
     let mut clicked_button = false;
     if hovered || game.favorite {
-        let (icon, color) = if game.favorite {
-            (Icon::HeartFilled, theme::DANGER)
-        } else {
-            (Icon::Heart, Color32::WHITE)
-        };
         let center = cover.right_top() + vec2(-25.0, 25.0);
-        if round_button(ui, response.id.with("favorite"), center, icon, color).clicked() {
+        if favorite_button(ui, response.id.with("favorite"), center, game.favorite).clicked() {
             *action = Some(Action::ToggleFavorite(game.id));
             clicked_button = true;
         }
@@ -319,13 +318,7 @@ pub fn card(
         let radius = if play.hovered() { 29.0 } else { 26.0 };
         theme::shadow(&painter, area, 28, Color32::from_black_alpha(150), 24);
         painter.circle_filled(center, radius, theme::ACCENT);
-        theme::icon(
-            &painter,
-            Icon::Play,
-            center + vec2(1.0, 0.0),
-            18.0,
-            Color32::WHITE,
-        );
+        theme::play_shape(&painter, center + vec2(1.0, 0.0), 18.0, Color32::WHITE);
         if hand(play).clicked() {
             *action = Some(Action::Play(game.id));
             clicked_button = true;
@@ -354,7 +347,19 @@ pub fn card(
         if ui.button("Change cover…").clicked() {
             *action = Some(Action::ChooseCover(game.id));
         }
-        if ui.button("Remove from library").clicked() {
+        if !libraries.is_empty() {
+            ui.menu_button("Move to library", |ui| {
+                let none = std::iter::once((None, "None"));
+                let named = libraries.iter().map(|c| (Some(c.id), c.name.as_str()));
+                for (id, name) in none.chain(named) {
+                    if ui.radio(game.library_id == id, name).clicked() {
+                        *action = Some(Action::Move(game.id, id));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if ui.button("Remove from launcher").clicked() {
             *action = Some(Action::AskRemove(game.id));
         }
     });

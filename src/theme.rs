@@ -1,8 +1,9 @@
-//! Colors, fonts and hand-painted icons.
+//! Colors, fonts and icons.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter,
-    Pos2, Rect, Shadow, Shape, Stroke, StrokeKind, TextureHandle, epaint::RectShape, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh,
+    Painter, Pos2, Rect, Shadow, Shape, Stroke, StrokeKind, TextureHandle, epaint::RectShape, pos2,
+    vec2,
 };
 
 pub const BG: Color32 = Color32::from_rgb(11, 12, 19);
@@ -56,6 +57,13 @@ pub fn apply(ctx: &egui::Context) {
         let chain = fonts.families.entry(family).or_insert(fallback.clone());
         chain.insert(0, name.into());
     }
+    fonts.font_data.insert(
+        "lucide".into(),
+        FontData::from_static(include_bytes!("../assets/icons/lucide.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), vec!["lucide".into()]);
     ctx.set_fonts(fonts);
 
     ctx.set_theme(egui::Theme::Dark);
@@ -136,74 +144,58 @@ pub fn glow(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     painter.add(mesh);
 }
 
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Grid,
-    Heart,
-    HeartFilled,
-    Clock,
-    Search,
-    Play,
-    Plus,
+pub fn glyph(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
 }
 
-/// Draws `icon` centered, fitting a square of side `size`.
-pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
+/// Draws an icon from the icon font centered on `center`.
+pub fn icon(painter: &Painter, symbol: char, center: Pos2, size: f32, color: Color32) {
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        symbol,
+        glyph(size * 1.15),
+        color,
+    );
+}
+
+/// A solid play triangle, which the outline icon font lacks.
+pub fn play_shape(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let s = size / 16.0;
     let at = |x: f32, y: f32| center + vec2(x, y) * s;
-    let stroke = Stroke::new((1.6 * s).max(1.2), color);
-    match icon {
-        Icon::Grid => {
-            for (x, y) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
-                let cell = Rect::from_min_max(at(x, y), at(x + 6.0, y + 6.0));
-                painter.rect_stroke(cell, 2, stroke, StrokeKind::Inside);
-            }
+    painter.add(Shape::convex_polygon(
+        vec![at(-4.5, -7.0), at(7.0, 0.0), at(-4.5, 7.0)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// A heart, outlined or solid: the favorite toggle needs both.
+pub fn heart(painter: &Painter, center: Pos2, size: f32, filled: bool, color: Color32) {
+    let s = size / 16.0;
+    let points: Vec<Pos2> = (0..32)
+        .map(|i| {
+            let t = i as f32 / 32.0 * std::f32::consts::TAU;
+            let x = 16.0 * t.sin().powi(3);
+            let y =
+                13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+            center + vec2(x * 0.47, (-y - 2.0) * 0.47) * s
+        })
+        .collect();
+    if filled {
+        // The outline is concave, so fill it as a fan around the center.
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(center, color);
+        for p in &points {
+            mesh.colored_vertex(*p, color);
         }
-        Icon::Heart | Icon::HeartFilled => {
-            let points: Vec<Pos2> = (0..32)
-                .map(|i| {
-                    let t = i as f32 / 32.0 * std::f32::consts::TAU;
-                    let x = 16.0 * t.sin().powi(3);
-                    let y = 13.0 * t.cos()
-                        - 5.0 * (2.0 * t).cos()
-                        - 2.0 * (3.0 * t).cos()
-                        - (4.0 * t).cos();
-                    at(x * 0.47, (-y - 2.0) * 0.47)
-                })
-                .collect();
-            if matches!(icon, Icon::HeartFilled) {
-                // The outline is concave, so fill it as a fan around the center.
-                let mut mesh = Mesh::default();
-                mesh.colored_vertex(center, color);
-                for p in &points {
-                    mesh.colored_vertex(*p, color);
-                }
-                for i in 0..32 {
-                    mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 32);
-                }
-                painter.add(mesh);
-            }
-            painter.add(Shape::closed_line(points, stroke));
+        for i in 0..32 {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 32);
         }
-        Icon::Clock => {
-            painter.circle_stroke(center, 7.0 * s, stroke);
-            painter.line_segment([center, at(0.0, -4.0)], stroke);
-            painter.line_segment([center, at(3.0, 1.5)], stroke);
-        }
-        Icon::Search => {
-            painter.circle_stroke(at(-1.5, -1.5), 5.0 * s, stroke);
-            painter.line_segment([at(2.5, 2.5), at(6.5, 6.5)], stroke);
-        }
-        Icon::Play => {
-            painter.add(Shape::convex_polygon(
-                vec![at(-4.5, -7.0), at(7.0, 0.0), at(-4.5, 7.0)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Plus => {
-            painter.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], stroke);
-            painter.line_segment([at(0.0, -6.0), at(0.0, 6.0)], stroke);
-        }
+        painter.add(mesh);
     }
+    painter.add(Shape::closed_line(
+        points,
+        Stroke::new((1.6 * s).max(1.2), color),
+    ));
 }

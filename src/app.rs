@@ -10,13 +10,15 @@ use eframe::egui::{
 };
 
 use crate::art::{Art, Shape};
+use crate::collections::{self, Editor};
 use crate::covers;
+use crate::icons;
 use crate::import::{self, ImportDialog};
 use crate::library::{self, Exited, Game, Library, playtime_label};
 use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
 use crate::steam::Installed;
-use crate::theme::{self, Icon, display, regular, semibold};
+use crate::theme::{self, display, regular, semibold};
 use crate::widgets::{self, Action, primary_button};
 
 const MIN_CARD_W: f32 = 160.0;
@@ -27,22 +29,27 @@ enum View {
     All,
     Favorites,
     Recent,
+    /// One of the user's libraries.
+    Library(u64),
 }
 
 impl View {
+    /// The title of a built-in view; libraries carry their own name.
     fn title(self) -> &'static str {
         match self {
-            Self::All => "Library",
+            Self::Library(_) => "",
+            Self::All => "All games",
             Self::Favorites => "Favorites",
             Self::Recent => "Recently played",
         }
     }
 
-    fn icon(self) -> Icon {
+    fn icon(self) -> char {
         match self {
-            Self::All => Icon::Grid,
-            Self::Favorites => Icon::Heart,
-            Self::Recent => Icon::Clock,
+            Self::All => icons::ALL_GAMES,
+            Self::Favorites => icons::FAVORITES,
+            Self::Recent => icons::RECENT,
+            Self::Library(_) => icons::library("folder"),
         }
     }
 }
@@ -99,6 +106,8 @@ pub struct Launcher {
     page: Option<u64>,
     store: Store,
     import: Option<ImportDialog>,
+    editor: Option<Editor>,
+    deleting_library: Option<u64>,
     /// Covers still being downloaded after an import.
     fetching: Vec<(import::CoverResults, usize)>,
     error: Option<String>,
@@ -151,6 +160,8 @@ impl Launcher {
                     .map(|d| d.join("details")),
             ),
             import: None,
+            editor: None,
+            deleting_library: None,
             fetching: Vec::new(),
             error,
             done_tx,
@@ -200,11 +211,12 @@ impl Launcher {
             if let Some(id) = self.library.add_steam(game) {
                 // Ids can be reused: never inherit old pictures.
                 self.clear_cover(id);
+                self.file_in_view(id);
                 added.push((id, game.app_id));
             }
         }
         self.save();
-        self.view = View::All;
+        self.leave_filtered_view();
         self.page = None;
         self.search.clear();
         if let Some(root) = &self.art.root
@@ -242,6 +254,34 @@ impl Launcher {
         }
     }
 
+    /// Puts a new game in the library being looked at, if one is.
+    fn file_in_view(&mut self, id: u64) {
+        if let View::Library(library) = self.view
+            && let Some(game) = self.library.get_mut(id)
+        {
+            game.library_id = Some(library);
+        }
+    }
+
+    /// Goes where newly added games can be seen.
+    fn leave_filtered_view(&mut self) {
+        if !matches!(self.view, View::Library(_)) {
+            self.view = View::All;
+        }
+    }
+
+    fn edit_library(&mut self, id: u64) {
+        if let Some(collection) = self.library.collection(id) {
+            self.editor = Some(Editor::edit(&self.library, collection));
+        }
+    }
+
+    fn show_view(&mut self, view: View) {
+        self.view = view;
+        self.selected = None;
+        self.page = None;
+    }
+
     /// Ids shown in the current view, in display order.
     fn visible(&self) -> Vec<u64> {
         let query = self.search.trim().to_lowercase();
@@ -253,6 +293,7 @@ impl Launcher {
                 View::All => true,
                 View::Favorites => g.favorite,
                 View::Recent => g.last_played.is_some(),
+                View::Library(id) => g.library_id == Some(id),
             })
             .filter(|g| g.name.to_lowercase().contains(&query))
             .collect();
@@ -295,6 +336,12 @@ impl Launcher {
             }
             Action::AskRemove(id) => self.removing = Some(id),
             Action::ChooseCover(id) => self.choose_cover(ctx, id),
+            Action::Move(id, library) => {
+                if let Some(game) = self.library.get_mut(id) {
+                    game.library_id = library;
+                    self.save();
+                }
+            }
             Action::Play(id) => {
                 self.selected = Some(id);
                 if self.running.contains(&id) {
@@ -332,9 +379,8 @@ impl Launcher {
                 20,
             );
             ui.painter().rect_filled(rect, 11, theme::ACCENT);
-            theme::icon(
+            theme::play_shape(
                 ui.painter(),
-                Icon::Play,
                 rect.center() + vec2(1.0, 0.0),
                 15.0,
                 Color32::WHITE,
@@ -357,6 +403,7 @@ impl Launcher {
                 View::All => games.count(),
                 View::Favorites => games.filter(|g| g.favorite).count(),
                 View::Recent => games.filter(|g| g.last_played.is_some()).count(),
+                View::Library(id) => games.filter(|g| g.library_id == Some(id)).count(),
             }
         };
         let counts = [View::All, View::Favorites, View::Recent].map(|v| (v, count(v)));
@@ -364,16 +411,14 @@ impl Launcher {
         for (view, n) in counts {
             let active = self.view == view;
             if widgets::nav_item(ui, view.icon(), view.title(), n, active).clicked() {
-                self.view = view;
-                self.selected = None;
-                self.page = None;
+                self.show_view(view);
             }
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let width = ui.available_width();
             ui.add_space(4.0);
-            if primary_button(ui, Icon::Plus, "Add game", vec2(width, 44.0)).clicked() {
+            if primary_button(ui, icons::ADD, "Add game", vec2(width, 44.0)).clicked() {
                 self.add = Some(AddDialog::default());
             }
             let import = egui::Button::new("Import from Steam");
@@ -413,8 +458,66 @@ impl Launcher {
                 );
             }
             ui.add_space(10.0);
-            ui.with_layout(Layout::top_down(Align::Min), |ui| self.shortcuts(ui));
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    self.library_list(ui);
+                    self.shortcuts(ui);
+                });
+            });
         });
+    }
+
+    /// The user's libraries, with a button to make one.
+    fn library_list(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("LIBRARIES")
+                    .font(semibold(9.5))
+                    .color(theme::MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let add = RichText::new(icons::ADD).font(theme::glyph(15.0));
+                if ui
+                    .add(egui::Button::new(add).frame(false))
+                    .on_hover_text("New library")
+                    .clicked()
+                {
+                    self.editor = Some(Editor::create());
+                }
+            });
+        });
+        if self.library.collections.is_empty() {
+            ui.label(
+                RichText::new("Make one with the + button.")
+                    .font(regular(12.0))
+                    .color(theme::MUTED),
+            );
+        }
+        for collection in self.library.collections.clone() {
+            let id = collection.id;
+            let games = self.library.games.iter();
+            let count = games.filter(|g| g.library_id == Some(id)).count();
+            let response = widgets::nav_item(
+                ui,
+                icons::library(&collection.icon),
+                &collection.name,
+                count,
+                self.view == View::Library(id),
+            );
+            if response.clicked() {
+                self.show_view(View::Library(id));
+            }
+            response.context_menu(|ui| {
+                if ui.button("Edit library…").clicked() {
+                    self.edit_library(id);
+                }
+                if ui.button("Delete library").clicked() {
+                    self.deleting_library = Some(id);
+                }
+            });
+        }
     }
 
     /// Quick access to favorite games, in whatever room the sidebar has left.
@@ -436,24 +539,34 @@ impl Launcher {
                 .font(semibold(9.5))
                 .color(theme::MUTED),
         );
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for game in favorites {
-                let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Card);
-                let active = self.selected == Some(game.id);
-                if widgets::shortcut(ui, &game, &art, active).clicked() {
-                    self.view = View::All;
-                    self.selected = Some(game.id);
-                    self.page = Some(game.id);
-                    self.search.clear();
-                }
+        for game in favorites {
+            let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Card);
+            let active = self.selected == Some(game.id);
+            if widgets::shortcut(ui, &game, &art, active).clicked() {
+                self.view = View::All;
+                self.selected = Some(game.id);
+                self.page = Some(game.id);
+                self.search.clear();
             }
-        });
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, shown: usize) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.view.title()).font(display(28.0)));
+            let library = match self.view {
+                View::Library(id) => self.library.collection(id).cloned(),
+                _ => None,
+            };
+            if let Some(library) = &library {
+                let symbol = icons::library(&library.icon).to_string();
+                ui.label(
+                    RichText::new(symbol)
+                        .font(theme::glyph(26.0))
+                        .color(theme::ACCENT_HOVER),
+                );
+            }
+            let title = library.as_ref().map_or(self.view.title(), |l| &l.name);
+            ui.label(RichText::new(title).font(display(28.0)));
             ui.label(
                 RichText::new(match shown {
                     1 => "1 game".to_owned(),
@@ -462,6 +575,16 @@ impl Launcher {
                 .font(regular(13.0))
                 .color(theme::MUTED),
             );
+            if let Some(library) = &library {
+                let edit = RichText::new(icons::EDIT).font(theme::glyph(15.0));
+                if ui.button(edit).on_hover_text("Edit library").clicked() {
+                    self.edit_library(library.id);
+                }
+                let delete = RichText::new(icons::DELETE).font(theme::glyph(15.0));
+                if ui.button(delete).on_hover_text("Delete library").clicked() {
+                    self.deleting_library = Some(library.id);
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.view != View::Recent {
                     egui::ComboBox::from_id_salt("sort")
@@ -482,11 +605,11 @@ impl Launcher {
                             top: 9,
                             bottom: 9,
                         })
-                        .desired_width(220.0),
+                        .desired_width(if library.is_some() { 140.0 } else { 220.0 }),
                 );
                 theme::icon(
                     ui.painter(),
-                    Icon::Search,
+                    icons::SEARCH,
                     pos2(search.rect.left() + 18.0, search.rect.center().y),
                     13.0,
                     theme::MUTED,
@@ -499,7 +622,9 @@ impl Launcher {
         let modal_open = self.add.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
-            || self.import.is_some();
+            || self.import.is_some()
+            || self.editor.is_some()
+            || self.deleting_library.is_some();
         let escape = !modal_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
         if ui.button("←  Back").clicked() || escape {
             self.page = None;
@@ -523,6 +648,33 @@ impl Launcher {
                     let running = self.running.contains(&game.id);
                     widgets::hero(ui, game, &art, running, &mut action);
                     ui.add_space(14.0);
+                    if !self.library.collections.is_empty() {
+                        let current = game
+                            .library_id
+                            .and_then(|id| self.library.collection(id))
+                            .map_or("None", |c| &c.name);
+                        ui.horizontal(|ui| {
+                            page::note(ui, "Library");
+                            egui::ComboBox::from_id_salt("game-library")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    let none = std::iter::once((None, "None"));
+                                    let named = self
+                                        .library
+                                        .collections
+                                        .iter()
+                                        .map(|c| (Some(c.id), c.name.as_str()));
+                                    for (id, name) in none.chain(named) {
+                                        if ui
+                                            .selectable_label(game.library_id == id, name)
+                                            .clicked()
+                                        {
+                                            action = Some(Action::Move(game.id, id));
+                                        }
+                                    }
+                                });
+                        });
+                    }
                     let app_id = game.steam_id.or_else(|| {
                         let root = self.art.root.as_deref()?;
                         covers::app_id(root, game.id)
@@ -625,6 +777,7 @@ impl Launcher {
                 View::All => "All games",
                 View::Favorites => "Your favorites",
                 View::Recent => "Play history",
+                View::Library(_) => "Games",
             })
             .font(semibold(16.0)),
         );
@@ -651,6 +804,7 @@ impl Launcher {
                             width,
                             self.selected == Some(id),
                             self.running.contains(&id),
+                            &self.library.collections,
                             action,
                         ),
                         None => {
@@ -674,6 +828,7 @@ impl Launcher {
                 ),
                 View::Favorites => ("No favorites yet", "Click the heart on a game."),
                 View::Recent => ("Nothing played yet", "Games you launch show up here."),
+                View::Library(_) => ("This library is empty", "Pick the games it should hold."),
             }
         };
         ui.vertical_centered(|ui| {
@@ -682,11 +837,19 @@ impl Launcher {
             ui.label(RichText::new(hint).color(theme::MUTED));
             if self.view == View::All && self.search.trim().is_empty() {
                 ui.add_space(8.0);
-                if primary_button(ui, Icon::Plus, "Add game", vec2(160.0, 44.0)).clicked() {
+                if primary_button(ui, icons::ADD, "Add game", vec2(160.0, 44.0)).clicked() {
                     self.add = Some(AddDialog::default());
                 }
                 if ui.button("Import from Steam").clicked() {
                     self.open_import();
+                }
+            }
+            if let View::Library(id) = self.view
+                && self.search.trim().is_empty()
+            {
+                ui.add_space(8.0);
+                if primary_button(ui, icons::ADD, "Choose games", vec2(170.0, 44.0)).clicked() {
+                    self.edit_library(id);
                 }
             }
         });
@@ -740,14 +903,15 @@ impl Launcher {
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(valid, |ui| {
-                            if primary_button(ui, Icon::Plus, "Add to library", vec2(160.0, 38.0))
+                            if primary_button(ui, icons::ADD, "Add game", vec2(140.0, 38.0))
                                 .clicked()
                             {
                                 let id = self
                                     .library
                                     .add(dialog.name.trim().to_owned(), path.clone());
+                                self.file_in_view(id);
                                 self.selected = Some(id);
-                                self.view = View::All;
+                                self.leave_filtered_view();
                                 self.page = None;
                                 self.search.clear();
                                 self.save();
@@ -766,6 +930,60 @@ impl Launcher {
                 });
             if keep && !modal.should_close() {
                 self.add = Some(dialog);
+            }
+        }
+
+        if let Some(mut editor) = self.editor.take() {
+            let mut outcome = collections::Outcome::Open;
+            let modal = egui::Modal::new(egui::Id::unique("library"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| outcome = editor.show(ui, &mut self.library));
+            match outcome {
+                collections::Outcome::Saved(id) => {
+                    self.save();
+                    self.search.clear();
+                    self.show_view(View::Library(id));
+                }
+                collections::Outcome::Open if !modal.should_close() => self.editor = Some(editor),
+                collections::Outcome::Open | collections::Outcome::Close => {}
+            }
+        }
+
+        if let Some(id) = self.deleting_library {
+            let name = self
+                .library
+                .collection(id)
+                .map_or("", |c| &c.name)
+                .to_owned();
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique("delete-library"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(
+                        RichText::new(format!("Delete the library {name}?")).font(display(18.0)),
+                    );
+                    ui.label(
+                        RichText::new("Its games stay in the launcher, under All games.")
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Delete").color(theme::DANGER))
+                            .clicked()
+                        {
+                            self.library.remove_collection(id);
+                            self.save();
+                            if self.view == View::Library(id) {
+                                self.show_view(View::All);
+                            }
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                });
+            if close || modal.should_close() {
+                self.deleting_library = None;
             }
         }
 
@@ -893,6 +1111,13 @@ fn demo_library() -> Library {
             game.favorite = favorite;
             game.last_played = (seconds > 0).then(|| now.saturating_sub(i as u64 * 86_400));
         }
+    }
+    for (name, icon, members) in [
+        ("Adventures", "swords", [1, 3, 8]),
+        ("Arcade", "joystick", [2, 5, 7]),
+    ] {
+        let id = library.put_collection(None, name.into(), icon.into());
+        library.set_members(id, &members.into());
     }
     library
 }
