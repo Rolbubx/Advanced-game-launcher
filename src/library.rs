@@ -3,17 +3,68 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Local, NaiveDate};
 use serde::Deserialize;
 
 use crate::db;
+use crate::process::{self, Handle};
 use crate::script::{self, Browser, Started};
+use crate::settings::Settings;
+use crate::steam;
+use crate::stores::{self, Found, Store};
 
-use crate::steam::{self, Installed};
+/// How far the player is with a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    None,
+    Backlog,
+    Playing,
+    Completed,
+    Dropped,
+}
 
-#[derive(Clone, Debug, Deserialize)]
+impl Status {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Backlog,
+        Self::Playing,
+        Self::Completed,
+        Self::Dropped,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No status",
+            Self::Backlog => "Want to play",
+            Self::Playing => "Playing",
+            Self::Completed => "Completed",
+            Self::Dropped => "Dropped",
+        }
+    }
+
+    /// The stored name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Backlog => "backlog",
+            Self::Playing => "playing",
+            Self::Completed => "completed",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        let found = Self::ALL.into_iter().find(|s| s.key() == key);
+        found.unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Game {
     pub id: u64,
     pub name: String,
@@ -38,6 +89,33 @@ pub struct Game {
     /// For custom games: the browser web addresses open in (`Browser::key`).
     #[serde(default)]
     pub browser: String,
+    /// Arguments for the program at `path`.
+    #[serde(default)]
+    pub args: String,
+    /// Start the program as administrator.
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(skip)]
+    pub status: Status,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub notes: String,
+    /// Identifies an Epic or GOG game in its store: `stores::Found::key`.
+    #[serde(default)]
+    pub store: String,
+    /// The address that makes its store start the game, if it has to.
+    #[serde(default)]
+    pub uri: String,
+}
+
+/// One time a game was played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Session {
+    pub game: u64,
+    /// Unix timestamp.
+    pub started: u64,
+    pub seconds: u64,
 }
 
 /// A library the user made: a named, separate shelf of games.
@@ -55,12 +133,38 @@ pub struct Library {
     pub games: Vec<Game>,
     #[serde(skip)]
     pub collections: Vec<Collection>,
+    /// Oldest first.
+    #[serde(skip)]
+    pub sessions: Vec<Session>,
+    #[serde(skip)]
+    pub settings: Settings,
 }
 
 impl Game {
     /// A custom game that only opens a web page, whose playtime is unknown.
     pub fn is_web(&self) -> bool {
         !self.command.contains('\n') && script::web_address(&self.command).is_some()
+    }
+
+    /// Started by its store, so there is no program or command to edit.
+    pub fn is_linked(&self) -> bool {
+        self.steam_id.is_some() || !self.uri.is_empty()
+    }
+
+    pub fn store_key(&self) -> Option<String> {
+        match self.steam_id {
+            Some(app_id) => Some(stores::steam_key(app_id)),
+            None => (!self.store.is_empty()).then(|| self.store.clone()),
+        }
+    }
+
+    pub fn store(&self) -> Option<Store> {
+        Store::of(&self.store_key()?)
+    }
+
+    /// The folder the game is installed in, when known.
+    pub fn folder(&self) -> Option<&Path> {
+        self.path.parent().filter(|dir| !dir.as_os_str().is_empty())
     }
 
     pub fn playtime_text(&self) -> String {
@@ -72,15 +176,17 @@ impl Game {
     }
 }
 
-/// Sent once a launched game's process exits.
+/// Sent once a launched game has closed.
 pub struct Exited {
     pub id: u64,
     pub seconds: u64,
+    /// Why it could not be started, if that only came out later.
+    pub error: Option<String>,
 }
 
 impl Library {
     pub fn default_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("AdvancedGameLauncher/library.db"))
+        Some(crate::data_dir()?.join("library.db"))
     }
 
     /// Reads the database. The first time, games are brought over from the
@@ -139,33 +245,49 @@ impl Library {
     }
 
     pub fn add(&mut self, name: String, path: PathBuf) -> u64 {
-        let id = self.games.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        // Never reused: desktop shortcuts refer to games by id.
+        let highest = self.games.iter().map(|g| g.id).max().unwrap_or(0);
+        let id = self.settings.next_id.max(highest + 1);
+        self.settings.next_id = id + 1;
         self.games.push(Game {
             id,
             name,
             path,
-            steam_id: None,
-            favorite: false,
-            play_seconds: 0,
-            last_played: None,
-            libraries: BTreeSet::new(),
-            command: String::new(),
-            browser: String::new(),
+            ..Game::default()
         });
         id
     }
 
-    /// Adds a Steam game, unless it is already there.
-    pub fn add_steam(&mut self, game: &Installed) -> Option<u64> {
-        if self.games.iter().any(|g| g.steam_id == Some(game.app_id)) {
+    /// Adds a game from a store, unless it is already there.
+    pub fn add_found(&mut self, found: &Found) -> Option<u64> {
+        let known = |g: &Game| g.store_key().as_ref() == Some(&found.key);
+        if self.games.iter().any(known) {
             return None;
         }
-        let id = self.add(game.name.clone(), PathBuf::new());
+        let id = self.add(found.name.clone(), found.path.clone());
         let added = self.get_mut(id)?;
-        added.steam_id = Some(game.app_id);
-        added.play_seconds = game.play_seconds;
-        added.last_played = game.last_played;
+        added.steam_id = found.steam_id;
+        if found.steam_id.is_none() {
+            added.store = found.key.clone();
+        }
+        added.args = found.args.clone();
+        added.uri = found.uri.clone();
+        added.play_seconds = found.play_seconds;
+        added.last_played = found.last_played;
         Some(id)
+    }
+
+    /// Counts playtime that just ended.
+    pub fn record(&mut self, id: u64, seconds: u64) {
+        let Some(game) = self.get_mut(id).filter(|_| seconds > 0) else {
+            return;
+        };
+        game.play_seconds += seconds;
+        self.sessions.push(Session {
+            game: id,
+            started: now().saturating_sub(seconds),
+            seconds,
+        });
     }
 
     pub fn get(&self, id: u64) -> Option<&Game> {
@@ -178,6 +300,7 @@ impl Library {
 
     pub fn remove(&mut self, id: u64) {
         self.games.retain(|g| g.id != id);
+        self.sessions.retain(|s| s.game != id);
     }
 }
 
@@ -187,55 +310,121 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Starts the game and reports back on `done` when its process ends.
+/// The local calendar day of a Unix timestamp.
+pub fn day_of(timestamp: u64) -> NaiveDate {
+    let utc = DateTime::from_timestamp(timestamp as i64, 0).unwrap_or_default();
+    utc.with_timezone(&Local).date_naive()
+}
+
+/// Blocks until a game has closed and returns its playtime.
+type Play = Box<dyn FnOnce(&Handle) -> Result<u64, String> + Send>;
+
+/// Starts the game and reports back on `done` when it has closed.
 pub fn launch(
     game: &Game,
     scripts: &Path,
     done: Sender<Exited>,
     wake: impl Fn() + Send + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<Arc<Handle>> {
     let id = game.id;
-    if let Some(app_id) = game.steam_id {
-        let mut opener = steam::start(app_id)?;
+    // Runs `play`, which returns the playtime, on a thread of its own.
+    let watch = move |handle: Handle, play: Play| {
+        let handle = Arc::new(handle);
+        let shared = handle.clone();
         std::thread::spawn(move || {
-            let _ = opener.wait();
-            let seconds = steam::wait_until_closed(app_id);
-            let _ = done.send(Exited { id, seconds });
+            let (seconds, error) = match play(&handle) {
+                Ok(seconds) => (seconds, None),
+                Err(e) => (0, Some(e)),
+            };
+            let _ = done.send(Exited { id, seconds, error });
             wake();
         });
-        return Ok(());
+        shared
+    };
+
+    if let Some(app_id) = game.steam_id {
+        let mut opener = steam::start(app_id)?;
+        return Ok(watch(
+            Handle::default(),
+            Box::new(move |handle| {
+                let _ = opener.wait();
+                Ok(steam::wait_until_closed(app_id, handle))
+            }),
+        ));
+    }
+    if !game.uri.is_empty() {
+        let mut opener = steam::open_uri(&game.uri)?;
+        let dir = game.folder().and_then(process::game_folder);
+        return Ok(watch(
+            if dir.is_some() {
+                Handle::stoppable()
+            } else {
+                Handle::default()
+            },
+            Box::new(move |handle| {
+                let _ = opener.wait();
+                // The store may update the game first.
+                Ok(dir.map_or(0, |dir| {
+                    process::follow_folder(dir, Duration::from_secs(300), handle)
+                }))
+            }),
+        ));
     }
     if !game.command.is_empty() {
         let browser = Browser::from_key(&game.browser);
-        match script::start(&game.command, browser, scripts, id)? {
-            Started::Script(child) => track(child, id, done, wake),
-            Started::Web(mut child) => {
-                // Only reap it: closing the browser is not closing the game.
-                std::thread::spawn(move || child.wait());
-                let _ = done.send(Exited { id, seconds: 0 });
-            }
+        return Ok(match script::start(&game.command, browser, scripts, id)? {
+            Started::Script(child) => watch(
+                Handle::stoppable(),
+                Box::new(move |handle| Ok(process::follow_child(child, None, handle))),
+            ),
+            // Closing the browser is not closing the game, so nothing is counted.
+            Started::Web(mut child) => watch(
+                Handle::default(),
+                Box::new(move |_| {
+                    let _ = child.wait();
+                    Ok(0)
+                }),
+            ),
+        });
+    }
+
+    let elevated = || {
+        let (path, args) = (game.path.clone(), game.args.clone());
+        Box::new(move |handle: &Handle| crate::elevated::run(&path, &args, handle))
+    };
+    if game.admin {
+        return Ok(watch(Handle::default(), elevated()));
+    }
+    match spawn(game) {
+        Ok(child) => {
+            let dir = game.folder().and_then(process::game_folder);
+            Ok(watch(
+                Handle::stoppable(),
+                Box::new(move |handle| Ok(process::follow_child(child, dir, handle))),
+            ))
         }
-        return Ok(());
+        // ERROR_ELEVATION_REQUIRED: the program itself demands administrator.
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(740) => {
+            Ok(watch(Handle::default(), elevated()))
+        }
+        Err(e) => Err(e),
     }
-    let mut command = Command::new(&game.path);
-    if let Some(dir) = game.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        command.current_dir(dir);
-    }
-    track(command.spawn()?, id, done, wake);
-    Ok(())
 }
 
-/// Reports how long `child` ran once it ends.
-fn track(mut child: Child, id: u64, done: Sender<Exited>, wake: impl Fn() + Send + 'static) {
-    std::thread::spawn(move || {
-        let started = Instant::now();
-        let _ = child.wait();
-        let _ = done.send(Exited {
-            id,
-            seconds: started.elapsed().as_secs(),
-        });
-        wake();
-    });
+fn spawn(game: &Game) -> std::io::Result<Child> {
+    let mut command = Command::new(&game.path);
+    if let Some(dir) = game.folder() {
+        command.current_dir(dir);
+    }
+    // Passed exactly as typed: Windows programs split their own arguments.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(&game.args);
+    }
+    #[cfg(not(windows))]
+    command.args(game.args.split_whitespace());
+    command.spawn()
 }
 
 pub fn playtime_label(seconds: u64) -> String {
@@ -251,8 +440,8 @@ pub fn last_played_label(last_played: Option<u64>) -> String {
     let Some(then) = last_played else {
         return "Never".into();
     };
-    match now().saturating_sub(then) / 86_400 {
-        0 => "Today".into(),
+    match (day_of(now()) - day_of(then)).num_days() {
+        ..=0 => "Today".into(),
         1 => "Yesterday".into(),
         days => format!("{days} days ago"),
     }
@@ -297,6 +486,15 @@ mod tests {
         game.command = "start https://mygame.com".into();
         game.browser = "chrome".into();
         assert!(game.is_web());
+        game.args = "-w \"x y\"".into();
+        game.admin = true;
+        game.status = Status::Completed;
+        game.hidden = true;
+        game.notes = "Line 1\nLine 2".into();
+        game.store = "gog:1".into();
+        game.uri = "x://y".into();
+        loaded.record(b, 42);
+        loaded.settings.accent = "teal".into();
         loaded.save(&file).unwrap();
         let mut loaded = Library::load(&file).unwrap();
         let game = loaded.get(b).unwrap();
@@ -305,6 +503,13 @@ mod tests {
             (game.command.as_str(), game.browser.as_str()),
             ("start https://mygame.com", "chrome")
         );
+        assert_eq!(game.args, "-w \"x y\"");
+        assert_eq!(game.notes, "Line 1\nLine 2");
+        assert_eq!((game.store.as_str(), game.uri.as_str()), ("gog:1", "x://y"));
+        assert!(game.admin && game.hidden && game.status == Status::Completed);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].seconds, 42);
+        assert_eq!(loaded.settings.accent, "teal");
 
         loaded.remove_collection(shelf);
         loaded.remove_collection(second);
@@ -361,15 +566,25 @@ mod tests {
     #[test]
     fn adding_steam_games_twice_is_harmless() {
         let mut lib = Library::default();
-        let installed = Installed {
-            app_id: 620,
+        let found = Found {
+            key: stores::steam_key(620),
             name: "Portal 2".into(),
+            steam_id: Some(620),
             play_seconds: 60,
-            last_played: None,
+            ..Found::default()
         };
-        let id = lib.add_steam(&installed).unwrap();
-        assert!(lib.add_steam(&installed).is_none());
+        let id = lib.add_found(&found).unwrap();
+        assert!(lib.add_found(&found).is_none());
         assert_eq!(lib.get(id).unwrap().steam_id, Some(620));
+        lib.record(id, 30);
+        lib.record(id, 0);
+        assert_eq!(lib.get(id).unwrap().play_seconds, 90);
+        assert_eq!(lib.sessions.len(), 1);
+
+        // Ids are never reused, and history goes with the game.
+        lib.remove(id);
+        assert!(lib.sessions.is_empty());
+        assert!(lib.add_found(&found).unwrap() > id);
     }
 
     #[test]

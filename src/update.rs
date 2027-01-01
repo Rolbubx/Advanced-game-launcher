@@ -14,6 +14,8 @@ const LATEST: &str = "https://api.github.com/repos/Rolbubx/Advanced-game-launche
 const DOWNLOADS: &str = "https://github.com/Rolbubx/Advanced-game-launcher/releases/download/";
 const ASSET: &str = "advanced-game-launcher.exe";
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Tells the new version to wait until this one has closed.
+pub const RESTARTED: &str = "--updated";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +125,7 @@ pub fn install(release: &Release) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     replace(&exe, &bytes).map_err(|e| format!("could not replace {} ({e})", exe.display()))?;
     std::process::Command::new(&exe)
+        .arg(RESTARTED)
         .spawn()
         .map_err(|e| format!("installed, but could not restart: {e}"))?;
     Ok(())

@@ -24,6 +24,14 @@ pub struct Details {
     pub metacritic: Option<u64>,
     pub minimum: Vec<Requirement>,
     pub recommended: Vec<Requirement>,
+    pub screenshots: Vec<Screenshot>,
+}
+
+/// Addresses of one screenshot in two sizes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screenshot {
+    pub small: String,
+    pub full: String,
 }
 
 fn decode_entities(text: &str) -> String {
@@ -114,6 +122,13 @@ fn requirements(html: &str) -> Vec<Requirement> {
         .collect()
 }
 
+/// Only pictures on Steam's own servers are fetched.
+fn is_steam_picture(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|host| host.ends_with(".steamstatic.com"))
+}
+
 /// `body` is the answer of the store's `appdetails` endpoint.
 fn parse(body: &Value, app_id: u64) -> Option<Details> {
     let entry = &body[app_id.to_string()];
@@ -154,6 +169,22 @@ fn parse(body: &Value, app_id: u64) -> Option<Details> {
         metacritic: data["metacritic"]["score"].as_u64(),
         minimum: level("minimum"),
         recommended: level("recommended"),
+        screenshots: data["screenshots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|shot| {
+                let url = |key: &str| {
+                    let url = shot[key].as_str().filter(|url| is_steam_picture(url))?;
+                    Some(url.to_owned())
+                };
+                Some(Screenshot {
+                    small: url("path_thumbnail")?,
+                    full: url("path_full")?,
+                })
+            })
+            .take(8)
+            .collect(),
     })
 }
 
@@ -194,6 +225,10 @@ mod tests {
             "about_the_game": "One<br><br>\t\tTwo <img src=\"x.png\"> <b>bold</b>",
             "developers": ["Valve"],
             "genres": [{ "description": "Action" }],
+            "screenshots": [
+                { "path_thumbnail": "https://a.steamstatic.com/s.jpg", "path_full": "https://a.steamstatic.com/f.jpg" },
+                { "path_thumbnail": "https://steamstatic.com.evil.com/s.jpg", "path_full": "https://a.steamstatic.com/f.jpg" },
+            ],
             "pc_requirements": { "minimum":
                 "<strong>Minimum:</strong><br><ul class=\"bb_ul\"><li><strong>OS *:</strong> Windows 7<br></li><li><strong>Memory:</strong> 2 GB RAM</li></ul>" },
         }}});
@@ -209,6 +244,7 @@ mod tests {
             ]
         );
         assert!(details.recommended.is_empty());
+        assert_eq!(details.screenshots.len(), 1);
     }
 
     #[test]

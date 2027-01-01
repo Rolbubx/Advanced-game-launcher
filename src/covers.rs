@@ -200,6 +200,32 @@ pub fn search(term: &str) -> Result<Vec<Match>, String> {
         .collect())
 }
 
+/// The Steam game called exactly `name`, ignoring case and punctuation.
+/// Blocks on the network.
+pub fn find_app(name: &str) -> Result<Option<u64>, String> {
+    let plain = |text: &str| -> String {
+        let letters = text.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let request = agent()
+        .get("https://store.steampowered.com/api/storesearch/")
+        .query("term", name)
+        .query("cc", "us")
+        .query("l", "en");
+    let found = parse_search(&json(&fetch(request)?)?);
+    let wanted = plain(name);
+    Ok(found
+        .into_iter()
+        .find(|(_, name, _)| !wanted.is_empty() && plain(name) == wanted)
+        .map(|(app_id, ..)| app_id))
+}
+
+/// A picture from Steam's servers. Blocks on the network.
+pub fn picture(url: &str) -> Result<ColorImage, String> {
+    let bytes = fetch(agent().get(url))?;
+    Ok(to_color_image(&decode(&bytes)?))
+}
+
 /// The poster and banner addresses in an asset lookup.
 fn parse_assets(body: &serde_json::Value) -> (Option<String>, Option<String>) {
     let assets = &body["response"]["store_items"][0]["assets"];

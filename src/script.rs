@@ -189,10 +189,7 @@ fn batch(command: &str, browser: Option<&Path>) -> String {
 fn open(url: &str, browser: Browser) -> io::Result<Child> {
     match browser.program()? {
         Some(program) => Command::new(program).arg(url).spawn(),
-        None if cfg!(windows) => Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn(),
-        None => Command::new("xdg-open").arg(url).spawn(),
+        None => crate::steam::open_uri(url),
     }
 }
 

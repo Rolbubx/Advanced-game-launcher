@@ -1,5 +1,7 @@
 //! Colors, fonts and icons.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh,
     Painter, Pos2, Rect, Shadow, Shape, Stroke, StrokeKind, TextureHandle, epaint::RectShape, pos2,
@@ -11,11 +13,64 @@ pub const SIDEBAR: Color32 = Color32::from_rgb(15, 17, 26);
 pub const SURFACE: Color32 = Color32::from_rgb(24, 27, 40);
 pub const SURFACE_HOVER: Color32 = Color32::from_rgb(35, 39, 57);
 pub const LINE: Color32 = Color32::from_rgb(35, 38, 55);
-pub const ACCENT: Color32 = Color32::from_rgb(122, 90, 248);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(146, 119, 255);
 pub const TEXT: Color32 = Color32::from_rgb(237, 238, 247);
 pub const MUTED: Color32 = Color32::from_rgb(138, 143, 170);
 pub const DANGER: Color32 = Color32::from_rgb(255, 92, 122);
+
+/// A color the user can choose for buttons, highlights and charts.
+pub struct Accent {
+    /// The stored name.
+    pub name: &'static str,
+    pub label: &'static str,
+    pub color: Color32,
+    /// A lighter shade, for hovering and for text.
+    pub light: Color32,
+}
+
+const fn accent_of(name: &'static str, label: &'static str, color: u32, light: u32) -> Accent {
+    const fn rgb(hex: u32) -> Color32 {
+        Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+    }
+    Accent {
+        name,
+        label,
+        color: rgb(color),
+        light: rgb(light),
+    }
+}
+
+pub const ACCENTS: [Accent; 6] = [
+    accent_of("violet", "Violet", 0x7A5AF8, 0x9277FF),
+    accent_of("blue", "Blue", 0x2F6FED, 0x5C92FF),
+    accent_of("teal", "Teal", 0x0C8577, 0x22AD9C),
+    accent_of("green", "Green", 0x2C8540, 0x49AD60),
+    accent_of("orange", "Orange", 0xC4500A, 0xEE7630),
+    accent_of("pink", "Pink", 0xCF3273, 0xF05C98),
+];
+
+/// Index of the accent in use.
+static CHOSEN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn accent() -> Color32 {
+    ACCENTS[CHOSEN.load(Ordering::Relaxed)].color
+}
+
+pub fn accent_hover() -> Color32 {
+    ACCENTS[CHOSEN.load(Ordering::Relaxed)].light
+}
+
+/// Switches to the accent called `name`, or the first one if unknown.
+pub fn set_accent(ctx: &egui::Context, name: &str) {
+    let found = ACCENTS.iter().position(|a| a.name == name);
+    CHOSEN.store(found.unwrap_or(0), Ordering::Relaxed);
+    ctx.all_styles_mut(|style| {
+        let v = &mut style.visuals;
+        v.selection.bg_fill = accent().gamma_multiply(0.55);
+        v.selection.stroke = Stroke::new(1.0, accent_hover());
+        v.widgets.active.bg_stroke = Stroke::new(1.0, accent());
+        v.widgets.open.bg_stroke = Stroke::new(1.0, accent());
+    });
+}
 
 pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
@@ -78,14 +133,12 @@ pub fn apply(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, LINE);
         v.extreme_bg_color = SURFACE;
         v.override_text_color = Some(TEXT);
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
-        v.selection.stroke = Stroke::new(1.0, ACCENT_HOVER);
         v.menu_corner_radius = CornerRadius::same(12);
         for (widget, fill, line) in [
             (&mut v.widgets.inactive, SURFACE, LINE),
             (&mut v.widgets.hovered, SURFACE_HOVER, SURFACE_HOVER),
-            (&mut v.widgets.active, SURFACE_HOVER, ACCENT),
-            (&mut v.widgets.open, SURFACE_HOVER, ACCENT),
+            (&mut v.widgets.active, SURFACE_HOVER, LINE),
+            (&mut v.widgets.open, SURFACE_HOVER, LINE),
         ] {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
@@ -198,4 +251,39 @@ pub fn heart(painter: &Painter, center: Pos2, size: f32, filled: bool, color: Co
         points,
         Stroke::new((1.6 * s).max(1.2), color),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let channel = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn accents_are_readable() {
+        for accent in &ACCENTS {
+            let name = accent.name;
+            let text = contrast(accent.color, Color32::WHITE);
+            assert!(text >= 4.5, "white on {name}: {text}");
+            let bar = contrast(accent.color, SIDEBAR);
+            assert!(bar >= 3.0, "{name} bars: {bar}");
+            let label = contrast(accent.light, SIDEBAR);
+            assert!(label >= 4.5, "light {name} text: {label}");
+        }
+    }
 }

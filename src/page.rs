@@ -4,15 +4,119 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
-use eframe::egui::{self, Frame, Margin, RichText, Ui, vec2};
+use eframe::egui::{
+    self, ColorImage, Frame, Margin, RichText, Sense, TextureHandle, TextureOptions, Ui, vec2,
+};
 
+use crate::covers;
 use crate::details::{self, Details, Requirement};
 use crate::theme::{self, regular, semibold};
 
 enum State {
     Loading(Receiver<Result<Details, String>>),
-    Ready(Details),
+    Ready(Box<(Details, Gallery)>),
     Failed(String),
+}
+
+type Pictures = Receiver<(usize, ColorImage)>;
+
+/// Screenshots, loaded in the background when a page is first shown.
+struct Gallery {
+    small: Vec<Option<TextureHandle>>,
+    loading: Pictures,
+    /// The enlarged one, with its full-size picture once that has arrived.
+    open: Option<(usize, Pictures, Option<TextureHandle>)>,
+}
+
+/// Downloads `urls` one by one; pictures that fail are left out.
+fn download(ctx: &egui::Context, urls: Vec<String>) -> Pictures {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        for (i, url) in urls.iter().enumerate() {
+            if let Ok(image) = covers::picture(url) {
+                if tx.send((i, image)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+    rx
+}
+
+impl Gallery {
+    fn new(ctx: &egui::Context, details: &Details) -> Self {
+        let urls: Vec<_> = details
+            .screenshots
+            .iter()
+            .map(|s| s.small.clone())
+            .collect();
+        Self {
+            small: vec![None; urls.len()],
+            loading: download(ctx, urls),
+            open: None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, details: &Details) {
+        if self.small.is_empty() {
+            return;
+        }
+        while let Ok((i, image)) = self.loading.try_recv() {
+            let texture = ui
+                .ctx()
+                .load_texture("screenshot", image, TextureOptions::LINEAR);
+            self.small[i] = Some(texture);
+        }
+        let size = vec2(213.0, 120.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("screenshots")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, texture) in self.small.iter().enumerate() {
+                        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                        let Some(texture) = texture else {
+                            ui.painter().rect_filled(rect, 10, theme::SURFACE);
+                            continue;
+                        };
+                        theme::image(ui.painter(), rect, texture, 10, 0.5);
+                        if response.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                            let url = details.screenshots[i].full.clone();
+                            self.open = Some((i, download(ui.ctx(), vec![url]), None));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            });
+        self.enlarged(ui.ctx());
+    }
+
+    fn enlarged(&mut self, ctx: &egui::Context) {
+        let Some((i, loading, full)) = &mut self.open else {
+            return;
+        };
+        if let Ok((_, image)) = loading.try_recv() {
+            *full = Some(ctx.load_texture("screenshot", image, TextureOptions::LINEAR));
+        }
+        // The small version stands in until the large one is there.
+        let Some(texture) = full.as_ref().or(self.small[*i].as_ref()) else {
+            return;
+        };
+        let room = ctx.content_rect().size() - vec2(80.0, 80.0);
+        let have = texture.resolution_vec2();
+        let size = have * (room.x / have.x).min(room.y / have.y);
+        let modal = egui::Modal::new(egui::Id::unique("screenshot"))
+            .frame(Frame::new())
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                theme::image(ui.painter(), rect, texture, 12, 0.5);
+                response.clicked()
+            });
+        if modal.inner || modal.should_close() {
+            self.open = None;
+        }
+    }
 }
 
 /// Store information fetched so far, by Steam app id.
@@ -27,6 +131,13 @@ impl Store {
             cache,
             games: HashMap::new(),
         }
+    }
+
+    /// Whether a screenshot is enlarged, which takes the Escape key.
+    pub fn is_enlarged(&self) -> bool {
+        self.games
+            .values()
+            .any(|state| matches!(state, State::Ready(ready) if ready.1.open.is_some()))
     }
 
     /// Draws what is known about `app_id`, fetching it first if needed.
@@ -48,7 +159,10 @@ impl Store {
             && let Ok(result) = rx.try_recv()
         {
             *state = match result {
-                Ok(details) => State::Ready(details),
+                Ok(details) => {
+                    let gallery = Gallery::new(ui.ctx(), &details);
+                    State::Ready(Box::new((details, gallery)))
+                }
                 Err(e) => State::Failed(e),
             };
         }
@@ -65,7 +179,11 @@ impl Store {
                 note(ui, &format!("Could not get game information: {error}"));
                 retry = ui.button("Try again").clicked();
             }
-            State::Ready(details) => body(ui, app_id, details),
+            State::Ready(ready) => {
+                let (details, gallery) = &mut **ready;
+                gallery.show(ui, details);
+                body(ui, app_id, details);
+            }
         }
         if retry {
             self.games.remove(&app_id);
@@ -100,7 +218,7 @@ fn body(ui: &mut Ui, app_id: u64, details: &Details) {
 }
 
 /// A titled panel as wide as its column.
-fn panel(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
+pub fn panel(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(theme::SIDEBAR)
         .stroke(egui::Stroke::new(1.0, theme::LINE))
@@ -160,7 +278,7 @@ fn requirement_list(ui: &mut Ui, title: &str, list: &[Requirement]) {
     ui.label(
         RichText::new(title)
             .font(semibold(10.5))
-            .color(theme::ACCENT_HOVER),
+            .color(theme::accent_hover()),
     );
     for (label, value) in list {
         ui.vertical(|ui| {

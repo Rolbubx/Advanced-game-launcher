@@ -2,7 +2,9 @@
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2,
@@ -12,19 +14,21 @@ use eframe::egui::{
 use crate::art::{Art, Shape};
 use crate::collections::{self, Editor};
 use crate::covers;
+use crate::gamepad::{self, Nav};
 use crate::icons;
 use crate::import::{self, ImportDialog};
-use crate::library::{self, Exited, Game, Library, playtime_label};
+use crate::instance::{self, Request};
+use crate::library::{self, Exited, Game, Library, Status};
 use crate::page::{self, Store};
 use crate::picker::{Outcome, Picker};
+use crate::process::Handle;
 use crate::script::Browser;
-use crate::shortcuts;
-use crate::steam::Installed;
+use crate::stores::Found;
 use crate::theme::{self, display, regular, semibold};
 use crate::update::{self, Release};
-use crate::widgets::{self, Action, primary_button};
+use crate::widgets::{self, Action, Running, primary_button};
+use crate::{Start, backup, settings, shortcuts, stats, steam};
 
-const MIN_CARD_W: f32 = 160.0;
 const GAP: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -34,6 +38,9 @@ enum View {
     Recent,
     /// One of the user's libraries.
     Library(u64),
+    Hidden,
+    Stats,
+    Settings,
 }
 
 impl View {
@@ -44,6 +51,9 @@ impl View {
             Self::All => "All games",
             Self::Favorites => "Favorites",
             Self::Recent => "Recently played",
+            Self::Hidden => "Hidden",
+            Self::Stats => "Statistics",
+            Self::Settings => "Settings",
         }
     }
 
@@ -52,7 +62,23 @@ impl View {
             Self::All => icons::ALL_GAMES,
             Self::Favorites => icons::FAVORITES,
             Self::Recent => icons::RECENT,
+            Self::Hidden => icons::HIDDEN,
+            Self::Stats => icons::STATS,
+            Self::Settings => icons::SETTINGS,
             Self::Library(_) => icons::library("folder"),
+        }
+    }
+
+    /// Whether this view lists `game`. Hidden games only show under Hidden.
+    fn contains(self, game: &Game) -> bool {
+        match self {
+            Self::Hidden => game.hidden,
+            _ if game.hidden => false,
+            Self::All => true,
+            Self::Favorites => game.favorite,
+            Self::Recent => game.last_played.is_some(),
+            Self::Library(id) => game.libraries.contains(&id),
+            Self::Stats | Self::Settings => false,
         }
     }
 }
@@ -77,7 +103,8 @@ impl Sort {
 /// Where the self-update stands.
 enum Update {
     Idle,
-    Checking(Receiver<Option<Release>>),
+    /// With whether the user asked, and so wants to hear the outcome.
+    Checking(Receiver<Result<Option<Release>, String>>, bool),
     /// Waiting for the user to accept or decline.
     Offered(Release),
     Installing(Release, Receiver<Result<(), String>>),
@@ -93,6 +120,10 @@ struct AddDialog {
     path: String,
     command: String,
     browser: Browser,
+    args: String,
+    admin: bool,
+    /// Started by its store, so only the name can be edited.
+    linked: bool,
 }
 
 impl AddDialog {
@@ -115,6 +146,9 @@ impl AddDialog {
             path: game.path.display().to_string(),
             command: game.command.clone(),
             browser: Browser::from_key(&game.browser),
+            args: game.args.clone(),
+            admin: game.admin,
+            linked: game.is_linked(),
         }
     }
 
@@ -123,7 +157,9 @@ impl AddDialog {
     }
 
     fn is_valid(&self) -> bool {
-        let runnable = if self.custom {
+        let runnable = if self.linked {
+            true
+        } else if self.custom {
             !self.command.trim().is_empty()
         } else {
             self.program().is_file()
@@ -132,6 +168,26 @@ impl AddDialog {
     }
 
     fn fields(&mut self, ui: &mut Ui) {
+        if self.linked {
+            ui.label(
+                RichText::new("Its store starts this game, so launch options are set there.")
+                    .color(theme::MUTED),
+            );
+        } else {
+            self.launch_fields(ui);
+        }
+        ui.label(RichText::new("Name").color(theme::MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.name)
+                .margin(Margin::symmetric(10, 8))
+                .desired_width(f32::INFINITY),
+        );
+        if !self.linked && !self.custom && !self.path.is_empty() && !self.program().is_file() {
+            ui.label(RichText::new("File not found.").color(theme::DANGER));
+        }
+    }
+
+    fn launch_fields(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.custom, false, "Program");
             ui.selectable_value(&mut self.custom, true, "Web or command");
@@ -183,15 +239,16 @@ impl AddDialog {
                     }
                 }
             });
-        }
-        ui.label(muted("Name"));
-        ui.add(
-            egui::TextEdit::singleline(&mut self.name)
-                .margin(Margin::symmetric(10, 8))
-                .desired_width(f32::INFINITY),
-        );
-        if !self.custom && !self.path.is_empty() && !self.program().is_file() {
-            ui.label(RichText::new("File not found.").color(theme::DANGER));
+            ui.label(muted("Launch options"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.args)
+                    .hint_text("-windowed -nointro")
+                    .margin(Margin::symmetric(10, 8))
+                    .desired_width(f32::INFINITY),
+            );
+            if cfg!(windows) {
+                ui.checkbox(&mut self.admin, "Run as administrator");
+            }
         }
     }
 }
@@ -205,7 +262,8 @@ pub struct Launcher {
     art: Art,
     search: String,
     selected: Option<u64>,
-    running: Vec<u64>,
+    /// Games being played, and the threads watching them.
+    running: Vec<(u64, Arc<Handle>)>,
     add: Option<AddDialog>,
     removing: Option<u64>,
     picker: Option<Picker>,
@@ -221,6 +279,31 @@ pub struct Launcher {
     scripts: PathBuf,
     editor: Option<Editor>,
     deleting_library: Option<u64>,
+    /// The game the user is asked about stopping.
+    stopping: Option<u64>,
+    /// The window was closed while a game runs, and the user is asked.
+    closing: bool,
+    /// Closing was confirmed.
+    quitting: bool,
+    /// The window was minimized for a game, and comes back after it.
+    tucked_away: bool,
+    /// A backup the user is asked about restoring.
+    restoring: Option<PathBuf>,
+    /// Only games with this status are listed.
+    filter: Option<Status>,
+    /// Changes that are saved once the user stops typing or dragging.
+    unsaved: bool,
+    autostart: bool,
+    fullscreen: bool,
+    minimize_first: bool,
+    /// Cards per row when the grid was last drawn.
+    columns: usize,
+    /// The selection moved and may be out of sight.
+    reveal: bool,
+    requests: Option<Receiver<Request>>,
+    controller: Option<Receiver<Nav>>,
+    /// A short message that goes away by itself.
+    notice: Option<(String, Instant)>,
     /// Covers still being downloaded after an import.
     fetching: Vec<(import::CoverResults, usize)>,
     error: Option<String>,
@@ -229,7 +312,8 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(ctx: &egui::Context, demo: bool) -> Self {
+    pub fn new(ctx: &egui::Context, start: &Start) -> Self {
+        let demo = start.demo;
         theme::apply(ctx);
         let (done_tx, done_rx) = channel();
         let mut error = None;
@@ -238,7 +322,13 @@ impl Launcher {
         } else {
             match Library::default_path() {
                 Some(file) => match Library::load(&file) {
-                    Ok(library) => (library, Some(file)),
+                    Ok(library) => {
+                        let today = library::day_of(library::now()).to_string();
+                        if let Err(e) = backup::daily(&file, &today) {
+                            error = Some(format!("Could not back up your library: {e}"));
+                        }
+                        (library, Some(file))
+                    }
                     Err(e) => {
                         error = Some(format!(
                             "Could not read {} ({e}). Changes will not be saved.",
@@ -250,6 +340,7 @@ impl Launcher {
                 None => (Library::default(), None),
             }
         };
+        theme::set_accent(ctx, &library.settings.accent);
         let mut launcher = Self {
             library,
             file: file.clone(),
@@ -281,6 +372,23 @@ impl Launcher {
             ),
             editor: None,
             deleting_library: None,
+            stopping: None,
+            closing: false,
+            quitting: false,
+            tucked_away: false,
+            restoring: None,
+            filter: None,
+            unsaved: false,
+            autostart: shortcuts::autostart(),
+            fullscreen: false,
+            minimize_first: start.minimized,
+            columns: 1,
+            reveal: false,
+            requests: crate::data_dir()
+                .filter(|_| !demo)
+                .map(|dir| instance::listen(dir, ctx.clone())),
+            controller: gamepad::listen(ctx.clone()),
+            notice: None,
             fetching: Vec::new(),
             error,
             done_tx,
@@ -288,37 +396,52 @@ impl Launcher {
         };
         launcher.add_shortcuts();
         if !demo {
-            launcher.check_for_update(ctx);
+            update::clean_up();
+            if launcher.library.settings.check_updates {
+                launcher.check_for_update(ctx, false);
+            }
+        }
+        if let Request::Launch(_) = start.request {
+            launcher.handle(start.request, ctx);
         }
         launcher
     }
 
-    fn check_for_update(&mut self, ctx: &egui::Context) {
+    fn check_for_update(&mut self, ctx: &egui::Context, asked: bool) {
         if !update::supported() {
             return;
         }
-        update::clean_up();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // Being offline is no reason to bother anyone at startup.
-            let _ = tx.send(update::check().ok().flatten());
+            let _ = tx.send(update::check());
             ctx.request_repaint();
         });
-        self.update = Update::Checking(rx);
+        self.update = Update::Checking(rx, asked);
     }
 
     fn poll_update(&mut self, ctx: &egui::Context) {
         match &self.update {
-            Update::Checking(rx) => {
-                if let Ok(found) = rx.try_recv() {
-                    self.update = found.map_or(Update::Idle, Update::Offered);
+            Update::Checking(rx, asked) => {
+                let (Ok(found), asked) = (rx.try_recv(), *asked) else {
+                    return;
+                };
+                self.update = Update::Idle;
+                match found {
+                    Ok(Some(release)) => self.update = Update::Offered(release),
+                    Ok(None) if asked => self.notify("You have the latest version."),
+                    Err(e) if asked => {
+                        self.error = Some(format!("Could not look for updates: {e}"));
+                    }
+                    // Being offline is no reason to bother anyone at startup.
+                    Ok(None) | Err(_) => {}
                 }
             }
             Update::Installing(_, rx) => match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.update = Update::Idle;
                     // The new version is already starting.
+                    self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Ok(Err(e)) => {
@@ -339,7 +462,7 @@ impl Launcher {
         let (release, installing) = match &self.update {
             Update::Offered(release) => (release.clone(), false),
             Update::Installing(release, _) => (release.clone(), true),
-            Update::Idle | Update::Checking(_) => return,
+            Update::Idle | Update::Checking(..) => return,
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("update"))
@@ -400,7 +523,33 @@ impl Launcher {
         }
     }
 
+    fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
+    }
+
+    /// Does what another start of the program asked for.
+    fn handle(&mut self, request: Request, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Request::Launch(id) = request {
+            if self.library.get(id).is_some() {
+                self.apply(Action::Play(id), ctx);
+            } else {
+                self.error = Some("That game is no longer in the launcher.".into());
+            }
+        }
+    }
+
+    fn running(&self, id: u64) -> Option<Running> {
+        let (_, handle) = self.running.iter().find(|r| r.0 == id)?;
+        Some(Running {
+            seconds: handle.seconds(),
+            can_stop: handle.can_stop(),
+        })
+    }
+
     fn save(&mut self) {
+        self.unsaved = false;
         if let Some(file) = &self.file
             && let Err(e) = self.library.save(file)
         {
@@ -431,19 +580,23 @@ impl Launcher {
             .library
             .games
             .iter()
-            .filter_map(|g| g.steam_id)
+            .filter_map(Game::store_key)
             .collect();
         self.import = Some(ImportDialog::new(known));
     }
 
-    fn import_games(&mut self, ctx: &egui::Context, games: &[Installed]) {
+    fn import_games(&mut self, ctx: &egui::Context, games: &[Found]) {
         let mut added = Vec::new();
         for game in games {
-            if let Some(id) = self.library.add_steam(game) {
+            if let Some(id) = self.library.add_found(game) {
                 // Ids can be reused: never inherit old pictures.
                 self.clear_cover(id);
                 self.file_in_view(id);
-                added.push((id, game.app_id));
+                added.push(import::Wanted {
+                    id,
+                    app_id: game.steam_id,
+                    name: game.name.clone(),
+                });
             }
         }
         self.save();
@@ -497,14 +650,20 @@ impl Launcher {
             return;
         };
         game.name = name;
-        if dialog.custom {
+        if dialog.linked {
+            // Nothing else to change.
+        } else if dialog.custom {
             game.path = PathBuf::new();
             game.command = dialog.command.trim().to_owned();
             game.browser = dialog.browser.key().to_owned();
+            game.args.clear();
+            game.admin = false;
         } else {
             game.path = dialog.program();
             game.command.clear();
             game.browser.clear();
+            game.args = dialog.args.trim().to_owned();
+            game.admin = dialog.admin;
         }
         if new {
             self.file_in_view(id);
@@ -536,6 +695,7 @@ impl Launcher {
 
     /// Goes where newly added games can be seen.
     fn leave_filtered_view(&mut self) {
+        self.filter = None;
         if !matches!(self.view, View::Library(_)) {
             self.view = View::All;
         }
@@ -560,12 +720,8 @@ impl Launcher {
             .library
             .games
             .iter()
-            .filter(|g| match self.view {
-                View::All => true,
-                View::Favorites => g.favorite,
-                View::Recent => g.last_played.is_some(),
-                View::Library(id) => g.libraries.contains(&id),
-            })
+            .filter(|g| self.view.contains(g))
+            .filter(|g| self.filter.is_none_or(|status| g.status == status))
             .filter(|g| g.name.to_lowercase().contains(&query))
             .collect();
         games.sort_by_key(|g| g.name.to_lowercase());
@@ -618,20 +774,63 @@ impl Launcher {
             Action::Edit(id) => {
                 self.add = self.library.get(id).map(AddDialog::for_game);
             }
+            Action::SetStatus(id, status) => {
+                if let Some(game) = self.library.get_mut(id) {
+                    game.status = status;
+                    self.save();
+                }
+            }
+            Action::ToggleHidden(id) => {
+                if let Some(game) = self.library.get_mut(id) {
+                    game.hidden = !game.hidden;
+                    let text = if game.hidden {
+                        format!("{} is now under Hidden.", game.name)
+                    } else {
+                        format!("{} is visible again.", game.name)
+                    };
+                    self.notify(text);
+                    self.save();
+                }
+                if self.view == View::Hidden && !self.library.games.iter().any(|g| g.hidden) {
+                    self.view = View::All;
+                }
+            }
+            Action::DesktopShortcut(id) => {
+                let Some(game) = self.library.get(id) else {
+                    return;
+                };
+                let icon = game.path.is_file().then_some(game.path.as_path());
+                match shortcuts::for_game(id, &game.name, icon) {
+                    Ok(()) => self.notify(format!("{} is on your desktop.", game.name)),
+                    Err(e) => self.error = Some(format!("Could not create the shortcut: {e}")),
+                }
+            }
+            Action::OpenFolder(id) => {
+                if let Some(dir) = self.library.get(id).and_then(Game::folder)
+                    && let Err(e) = steam::open_folder(dir)
+                {
+                    self.error = Some(format!("Could not open the folder: {e}"));
+                }
+            }
+            Action::AskStop(id) => self.stopping = Some(id),
             Action::Play(id) => {
                 self.selected = Some(id);
-                if self.running.contains(&id) {
+                if self.running(id).is_some() {
                     return;
                 }
                 let Some(game) = self.library.get(id) else {
                     return;
                 };
-                let ctx = ctx.clone();
+                let (ctx, wake) = (ctx.clone(), ctx.clone());
                 match library::launch(game, &self.scripts, self.done_tx.clone(), move || {
                     ctx.request_repaint()
                 }) {
-                    Ok(()) => {
-                        self.running.push(id);
+                    Ok(handle) => {
+                        self.running.push((id, handle));
+                        if self.library.settings.minimize_on_launch && !game.is_web() {
+                            self.tucked_away = true;
+                            wake.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
                         if let Some(game) = self.library.get_mut(id) {
                             game.last_played = Some(library::now());
                         }
@@ -653,10 +852,10 @@ impl Launcher {
                 ui.painter(),
                 rect,
                 11,
-                theme::ACCENT.gamma_multiply(0.5),
+                theme::accent().gamma_multiply(0.5),
                 20,
             );
-            ui.painter().rect_filled(rect, 11, theme::ACCENT);
+            ui.painter().rect_filled(rect, 11, theme::accent());
             theme::play_shape(
                 ui.painter(),
                 rect.center() + vec2(1.0, 0.0),
@@ -672,21 +871,45 @@ impl Launcher {
                         .color(theme::MUTED),
                 );
             });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let active = self.view == View::Settings && self.page.is_none();
+                let color = if active {
+                    theme::accent_hover()
+                } else {
+                    theme::MUTED
+                };
+                let gear = RichText::new(icons::SETTINGS)
+                    .font(theme::glyph(17.0))
+                    .color(color);
+                if ui
+                    .add(egui::Button::new(gear).frame(false))
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
+                    self.show_view(View::Settings);
+                }
+            });
         });
         ui.add_space(20.0);
 
-        let count = |view: View| {
-            let games = self.library.games.iter();
-            match view {
-                View::All => games.count(),
-                View::Favorites => games.filter(|g| g.favorite).count(),
-                View::Recent => games.filter(|g| g.last_played.is_some()).count(),
-                View::Library(id) => games.filter(|g| g.libraries.contains(&id)).count(),
-            }
-        };
-        let counts = [View::All, View::Favorites, View::Recent].map(|v| (v, count(v)));
         ui.spacing_mut().item_spacing.y = 4.0;
-        for (view, n) in counts {
+        for view in [
+            View::All,
+            View::Favorites,
+            View::Recent,
+            View::Hidden,
+            View::Stats,
+        ] {
+            let n = self
+                .library
+                .games
+                .iter()
+                .filter(|g| view.contains(g))
+                .count();
+            if view == View::Hidden && n == 0 {
+                continue;
+            }
+            let n = (view != View::Stats).then_some(n);
             let active = self.view == view;
             if widgets::nav_item(ui, view.icon(), view.title(), n, active).clicked() {
                 self.show_view(view);
@@ -699,7 +922,7 @@ impl Launcher {
             if primary_button(ui, icons::ADD, "Add game", vec2(width, 44.0)).clicked() {
                 self.add = Some(AddDialog::default());
             }
-            let import = egui::Button::new("Import from Steam");
+            let import = egui::Button::new("Import games");
             if ui.add_sized(vec2(width, 40.0), import).clicked() {
                 self.open_import();
             }
@@ -713,27 +936,6 @@ impl Launcher {
                             .color(theme::MUTED),
                     );
                 });
-            }
-            let total: u64 = self.library.games.iter().map(|g| g.play_seconds).sum();
-            if total > 0 {
-                ui.add_space(10.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(rect, 12, theme::SURFACE);
-                painter.text(
-                    rect.min + vec2(14.0, 12.0),
-                    Align2::LEFT_TOP,
-                    "TOTAL PLAYTIME",
-                    semibold(9.5),
-                    theme::MUTED,
-                );
-                painter.text(
-                    rect.min + vec2(14.0, 28.0),
-                    Align2::LEFT_TOP,
-                    playtime_label(total),
-                    display(20.0),
-                    theme::TEXT,
-                );
             }
             ui.add_space(10.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -776,12 +978,12 @@ impl Launcher {
         for collection in self.library.collections.clone() {
             let id = collection.id;
             let games = self.library.games.iter();
-            let count = games.filter(|g| g.libraries.contains(&id)).count();
+            let count = games.filter(|g| View::Library(id).contains(g)).count();
             let response = widgets::nav_item(
                 ui,
                 icons::library(&collection.icon),
                 &collection.name,
-                count,
+                Some(count),
                 self.view == View::Library(id),
             );
             if response.clicked() {
@@ -804,7 +1006,7 @@ impl Launcher {
             .library
             .games
             .iter()
-            .filter(|g| g.favorite)
+            .filter(|g| View::Favorites.contains(g))
             .cloned()
             .collect();
         if favorites.is_empty() {
@@ -840,7 +1042,7 @@ impl Launcher {
                 ui.label(
                     RichText::new(symbol)
                         .font(theme::glyph(26.0))
-                        .color(theme::ACCENT_HOVER),
+                        .color(theme::accent_hover()),
                 );
             }
             let title = library.as_ref().map_or(self.view.title(), |l| &l.name);
@@ -864,16 +1066,28 @@ impl Launcher {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.view != View::Recent {
-                    egui::ComboBox::from_id_salt("sort")
-                        .selected_text(self.sort.label())
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
+                let label = match self.filter {
+                    Some(status) => status.label(),
+                    None if self.view == View::Recent => "All statuses",
+                    None => self.sort.label(),
+                };
+                egui::ComboBox::from_id_salt("sort")
+                    .selected_text(label)
+                    .width(130.0)
+                    .height(400.0)
+                    .show_ui(ui, |ui| {
+                        if self.view != View::Recent {
+                            page::note(ui, "Sort by");
                             for sort in [Sort::Name, Sort::Recent, Sort::Playtime] {
                                 ui.selectable_value(&mut self.sort, sort, sort.label());
                             }
-                        });
-                }
+                        }
+                        page::note(ui, "Show");
+                        ui.selectable_value(&mut self.filter, None, "All statuses");
+                        for status in Status::ALL {
+                            ui.selectable_value(&mut self.filter, Some(status), status.label());
+                        }
+                    });
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search games")
@@ -896,17 +1110,160 @@ impl Launcher {
         });
     }
 
-    fn game_page(&mut self, ui: &mut Ui, game: &Game) {
-        let modal_open = self.add.is_some()
+    /// Whether a dialog is open, which then gets the keyboard.
+    fn modal_open(&self) -> bool {
+        self.add.is_some()
             || self.removing.is_some()
             || self.picker.is_some()
             || self.import.is_some()
             || self.welcome.is_some()
-            || !matches!(self.update, Update::Idle | Update::Checking(_))
+            || !matches!(self.update, Update::Idle | Update::Checking(..))
             || self.editor.is_some()
-            || self.deleting_library.is_some();
-        let escape = !modal_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if ui.button("←  Back").clicked() || escape {
+            || self.deleting_library.is_some()
+            || self.stopping.is_some()
+            || self.restoring.is_some()
+            || self.closing
+            || self.store.is_enlarged()
+    }
+
+    /// Moves around with the arrow keys or a controller.
+    fn navigate(&mut self, ctx: &egui::Context) {
+        let mut moves = Vec::new();
+        if let Some(rx) = &self.controller {
+            let pads: Vec<Nav> = rx.try_iter().collect();
+            // A controller in use by a game must not move things here.
+            if self.library.settings.controller && ctx.input(|i| i.focused) {
+                moves.extend(pads);
+            }
+        }
+        // A focused control handles the keyboard itself.
+        if ctx.memory(|m| m.focused()).is_none() {
+            moves.extend(gamepad::keys(ctx));
+        }
+        if self.modal_open() {
+            return;
+        }
+        for nav in moves {
+            self.move_by(nav, ctx);
+        }
+    }
+
+    fn move_by(&mut self, nav: Nav, ctx: &egui::Context) {
+        if let Some(id) = self.page {
+            match nav {
+                Nav::Back => self.page = None,
+                Nav::Confirm | Nav::Play => self.apply(Action::Play(id), ctx),
+                Nav::Favorite => self.apply(Action::ToggleFavorite(id), ctx),
+                _ => {}
+            }
+            return;
+        }
+        let visible = self.visible();
+        let at = visible.iter().position(|&id| Some(id) == self.selected);
+        let chosen = at.map(|i| visible[i]);
+        match nav {
+            Nav::Left | Nav::Right | Nav::Up | Nav::Down => {
+                if let Some(i) = gamepad::step(at, nav, self.columns, visible.len()) {
+                    self.selected = Some(visible[i]);
+                    self.reveal = true;
+                }
+            }
+            Nav::PreviousView | Nav::NextView => {
+                let mut views = vec![View::All, View::Favorites, View::Recent];
+                let libraries = self.library.collections.iter();
+                views.extend(libraries.map(|c| View::Library(c.id)));
+                let at = views.iter().position(|&v| v == self.view).unwrap_or(0);
+                let by = if nav == Nav::NextView {
+                    1
+                } else {
+                    views.len() - 1
+                };
+                self.show_view(views[(at + by) % views.len()]);
+            }
+            Nav::Back => self.selected = None,
+            Nav::Confirm => {
+                if let Some(id) = chosen {
+                    self.apply(Action::Open(id), ctx);
+                }
+            }
+            Nav::Play => {
+                if let Some(id) = chosen {
+                    self.apply(Action::Play(id), ctx);
+                }
+            }
+            Nav::Favorite => {
+                if let Some(id) = chosen {
+                    self.apply(Action::ToggleFavorite(id), ctx);
+                }
+            }
+        }
+    }
+
+    /// The row under a game's banner: status, libraries and tools.
+    fn game_tools(&mut self, ui: &mut Ui, game: &Game, action: &mut Option<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            let mut status = game.status;
+            egui::ComboBox::from_id_salt("status")
+                .selected_text(status.label())
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for choice in Status::ALL {
+                        ui.selectable_value(&mut status, choice, choice.label());
+                    }
+                });
+            if status != game.status {
+                *action = Some(Action::SetStatus(game.id, status));
+            }
+            if ui.button("Edit game…").clicked() {
+                *action = Some(Action::Edit(game.id));
+            }
+            if cfg!(windows) && ui.button("Desktop shortcut").clicked() {
+                *action = Some(Action::DesktopShortcut(game.id));
+            }
+            if game.folder().is_some() && ui.button("Open folder").clicked() {
+                *action = Some(Action::OpenFolder(game.id));
+            }
+            let hide = if game.hidden { "Unhide" } else { "Hide" };
+            if ui.button(hide).clicked() {
+                *action = Some(Action::ToggleHidden(game.id));
+            }
+        });
+        if !self.library.collections.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                page::note(ui, "Libraries");
+                for c in &self.library.collections {
+                    let inside = game.libraries.contains(&c.id);
+                    if ui.selectable_label(inside, &c.name).clicked() {
+                        *action = Some(Action::ToggleLibrary(game.id, c.id));
+                    }
+                }
+            });
+        }
+        let mut facts = Vec::new();
+        if let Some(store) = game.store() {
+            facts.push(format!("From {}", store.label()));
+        }
+        let sessions = self.library.sessions.iter();
+        match sessions.filter(|s| s.game == game.id).count() {
+            0 => {}
+            1 => facts.push("Played once from here".into()),
+            n => facts.push(format!("Played {n} times from here")),
+        }
+        if !facts.is_empty() {
+            page::note(ui, &facts.join("  ·  "));
+        }
+        if let Some(stored) = self.library.get_mut(game.id) {
+            let notes = egui::TextEdit::multiline(&mut stored.notes)
+                .hint_text("Your notes: where you are, codes, builds…")
+                .margin(Margin::symmetric(12, 10))
+                .desired_rows(2)
+                .desired_width(f32::INFINITY);
+            self.unsaved |= ui.add(notes).changed();
+        }
+    }
+
+    fn game_page(&mut self, ui: &mut Ui, game: &Game) {
+        if ui.button("←  Back").clicked() {
             self.page = None;
         }
         ui.add_space(4.0);
@@ -925,23 +1282,10 @@ impl Launcher {
                 };
                 Frame::new().inner_margin(margin).show(ui, |ui| {
                     let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Hero);
-                    let running = self.running.contains(&game.id);
-                    widgets::hero(ui, game, &art, running, &mut action);
+                    widgets::hero(ui, game, &art, self.running(game.id), &mut action);
                     ui.add_space(14.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if !self.library.collections.is_empty() {
-                            page::note(ui, "Libraries");
-                            for c in &self.library.collections {
-                                let inside = game.libraries.contains(&c.id);
-                                if ui.selectable_label(inside, &c.name).clicked() {
-                                    action = Some(Action::ToggleLibrary(game.id, c.id));
-                                }
-                            }
-                        }
-                        if game.steam_id.is_none() && ui.button("Edit game…").clicked() {
-                            action = Some(Action::Edit(game.id));
-                        }
-                    });
+                    self.game_tools(ui, game, &mut action);
+                    ui.add_space(6.0);
                     let app_id = game.steam_id.or_else(|| {
                         let root = self.art.root.as_deref()?;
                         covers::app_id(root, game.id)
@@ -985,6 +1329,10 @@ impl Launcher {
             self.game_page(ui, &game);
             return;
         }
+        if matches!(self.view, View::Stats | View::Settings) {
+            self.plain_page(ui);
+            return;
+        }
         let visible = self.visible();
         let featured = self.featured(&visible);
 
@@ -994,7 +1342,7 @@ impl Launcher {
             ui.painter(),
             pos2(area.right() - area.width() * 0.2, area.top()),
             area.width() * 0.55,
-            theme::ACCENT.gamma_multiply(0.10),
+            theme::accent().gamma_multiply(0.10),
         );
 
         self.header(ui, visible.len());
@@ -1026,6 +1374,96 @@ impl Launcher {
         }
     }
 
+    /// The statistics and settings pages.
+    fn plain_page(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(self.view.title()).font(display(28.0)));
+        ui.add_space(8.0);
+        self.error_banner(ui);
+        egui::ScrollArea::vertical()
+            .id_salt(self.view.title())
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                let margin = Margin {
+                    left: 0,
+                    right: 14,
+                    top: 0,
+                    bottom: 16,
+                };
+                Frame::new().inner_margin(margin).show(ui, |ui| {
+                    if self.view == View::Stats {
+                        if let Some(id) = stats::show(ui, &self.library) {
+                            self.page = Some(id);
+                        }
+                        return;
+                    }
+                    let settings = &mut self.library.settings;
+                    if let Some(request) = settings::show(ui, settings, self.autostart) {
+                        self.change_settings(request, ui.ctx());
+                    }
+                });
+            });
+    }
+
+    fn change_settings(&mut self, request: settings::Request, ctx: &egui::Context) {
+        match request {
+            settings::Request::Changed => {
+                theme::set_accent(ctx, &self.library.settings.accent);
+                self.unsaved = true;
+            }
+            settings::Request::CheckForUpdates => self.check_for_update(ctx, true),
+            settings::Request::Autostart(on) => match shortcuts::set_autostart(on) {
+                Ok(()) => self.autostart = on,
+                Err(e) => self.error = Some(format!("Could not change that: {e}")),
+            },
+            settings::Request::ExportBackup => {
+                let file = rfd::FileDialog::new()
+                    .add_filter("Library backup", &["db"])
+                    .set_file_name("game-launcher-backup.db")
+                    .save_file();
+                if let Some(file) = file {
+                    match backup::export(&self.library, &file) {
+                        Ok(()) => self.notify("Backup saved."),
+                        Err(e) => self.error = Some(format!("Could not save the backup: {e}")),
+                    }
+                }
+            }
+            settings::Request::RestoreBackup => {
+                self.restoring = rfd::FileDialog::new()
+                    .add_filter("Library backup", &["db"])
+                    .pick_file();
+            }
+            settings::Request::OpenDataFolder => {
+                if let Some(dir) = self.file.as_deref().and_then(Path::parent)
+                    && let Err(e) = steam::open_folder(dir)
+                {
+                    self.error = Some(format!("Could not open the folder: {e}"));
+                }
+            }
+        }
+    }
+
+    fn restore(&mut self, ctx: &egui::Context, from: &Path) {
+        let Some(file) = &self.file else {
+            self.error = Some("Nothing is being saved, so nothing can be restored.".into());
+            return;
+        };
+        match backup::restore(file, from) {
+            Ok(library) => {
+                // Ids handed out since the backup must still not be reused.
+                let next_id = self.library.settings.next_id;
+                self.library = library;
+                let settings = &mut self.library.settings;
+                settings.next_id = settings.next_id.max(next_id);
+                theme::set_accent(ctx, &settings.accent);
+                self.art = Art::new(self.art.root.take());
+                self.show_view(View::All);
+                self.save();
+                self.notify("Backup restored.");
+            }
+            Err(e) => self.error = Some(format!("Could not restore the backup: {e}")),
+        }
+    }
+
     fn grid(
         &mut self,
         ui: &mut Ui,
@@ -1035,8 +1473,7 @@ impl Launcher {
     ) {
         if let Some(game) = featured {
             let art = self.art.cover(ui.ctx(), game.id, &game.name, Shape::Hero);
-            let running = self.running.contains(&game.id);
-            widgets::hero(ui, game, &art, running, action);
+            widgets::hero(ui, game, &art, self.running(game.id), action);
             ui.add_space(18.0);
         }
         ui.label(
@@ -1044,7 +1481,8 @@ impl Launcher {
                 View::All => "All games",
                 View::Favorites => "Your favorites",
                 View::Recent => "Play history",
-                View::Library(_) => "Games",
+                View::Hidden => "Hidden games",
+                View::Library(_) | View::Stats | View::Settings => "Games",
             })
             .font(semibold(16.0)),
         );
@@ -1053,13 +1491,20 @@ impl Launcher {
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
         // Stretch the cards so that each row fills the width.
         let available = ui.available_width();
-        let columns = ((available + GAP) / (MIN_CARD_W + GAP)).floor().max(1.0);
+        let columns = ((available + GAP) / (self.library.settings.card_width + GAP))
+            .floor()
+            .max(1.0);
+        self.columns = columns as usize;
         let width = ((available - GAP * (columns - 1.0)) / columns).floor();
         ui.horizontal_wrapped(|ui| {
             for &id in visible {
                 if let Some(game) = self.library.get(id) {
                     // Only paint posters that are about to be on screen.
                     let next = Rect::from_min_size(ui.cursor().min, vec2(width, width * 1.6));
+                    if self.reveal && self.selected == Some(id) {
+                        self.reveal = false;
+                        ui.scroll_to_rect(next.expand(GAP), None);
+                    }
                     let art = ui
                         .is_rect_visible(next)
                         .then(|| self.art.cover(ui.ctx(), id, &game.name, Shape::Card));
@@ -1070,7 +1515,7 @@ impl Launcher {
                             &art,
                             width,
                             self.selected == Some(id),
-                            self.running.contains(&id),
+                            self.running(id).is_some(),
                             &self.library.collections,
                             action,
                         ),
@@ -1085,7 +1530,9 @@ impl Launcher {
     }
 
     fn empty_state(&mut self, ui: &mut Ui) {
-        let (title, hint) = if !self.search.trim().is_empty() {
+        let (title, hint) = if self.filter.is_some() {
+            ("No match", "No game here has that status.")
+        } else if !self.search.trim().is_empty() {
             ("No match", "Try another search.")
         } else {
             match self.view {
@@ -1096,18 +1543,25 @@ impl Launcher {
                 View::Favorites => ("No favorites yet", "Click the heart on a game."),
                 View::Recent => ("Nothing played yet", "Games you launch show up here."),
                 View::Library(_) => ("This library is empty", "Pick the games it should hold."),
+                View::Hidden | View::Stats | View::Settings => ("Nothing here", ""),
             }
         };
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.3).max(20.0));
             ui.label(RichText::new(title).font(display(20.0)));
             ui.label(RichText::new(hint).color(theme::MUTED));
+            if self.filter.is_some() {
+                if ui.button("Show all statuses").clicked() {
+                    self.filter = None;
+                }
+                return;
+            }
             if self.view == View::All && self.search.trim().is_empty() {
                 ui.add_space(8.0);
                 if primary_button(ui, icons::ADD, "Add game", vec2(160.0, 44.0)).clicked() {
                     self.add = Some(AddDialog::default());
                 }
-                if ui.button("Import from Steam").clicked() {
+                if ui.button("Import games").clicked() {
                     self.open_import();
                 }
             }
@@ -1274,6 +1728,78 @@ impl Launcher {
             }
         }
 
+        if let Some(id) = self.stopping {
+            let name = self.library.get(id).map_or("", |g| &g.name);
+            let title = format!("Stop {name}?");
+            let answer = ask(ctx, dialog_frame, &title, "Stop", |ui| {
+                page::note(
+                    ui,
+                    "It is closed at once. Progress you did not save is lost.",
+                );
+            });
+            if let Some(stop) = answer {
+                self.stopping = None;
+                if stop && let Some((_, handle)) = self.running.iter().find(|r| r.0 == id) {
+                    handle.stop();
+                }
+            }
+        }
+
+        if let Some(from) = self.restoring.clone() {
+            let title = "Restore this backup?";
+            let answer = ask(
+                ctx,
+                dialog_frame,
+                title,
+                "Restore",
+                settings::restore_warning,
+            );
+            if let Some(restore) = answer {
+                self.restoring = None;
+                if restore {
+                    self.restore(ctx, &from);
+                }
+            }
+        }
+
+        if self.closing {
+            if self.running.is_empty() {
+                // The game closed while the question was open.
+                self.quit(ctx);
+                return;
+            }
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("closing"))
+                .frame(dialog_frame)
+                .show(ctx, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(RichText::new("A game is still running").font(display(18.0)));
+                    page::note(
+                        ui,
+                        "Playtime is only counted while the launcher is open. \
+                         Minimize it to keep counting.",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let size = vec2(130.0, 38.0);
+                        if primary_button(ui, icons::RECENT, "Minimize", size).clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Close anyway").clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            match answer {
+                Some(true) => self.quit(ctx),
+                Some(false) => {
+                    self.closing = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                None if modal.should_close() => self.closing = false,
+                None => {}
+            }
+        }
+
         if let Some(id) = self.removing {
             let name = self.library.get(id).map_or("", |g| &g.name).to_owned();
             let mut close = false;
@@ -1306,14 +1832,116 @@ impl Launcher {
     }
 }
 
+/// A yes-or-no question about something that cannot be undone. `None` while
+/// it is open.
+fn ask(
+    ctx: &egui::Context,
+    frame: Frame,
+    title: &str,
+    yes: &str,
+    body: impl FnOnce(&mut Ui),
+) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique(title))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(title).font(display(18.0)));
+            body(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(RichText::new(yes).color(theme::DANGER)).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    answer.or_else(|| modal.should_close().then_some(false))
+}
+
+impl Launcher {
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn notice(&mut self, ctx: &egui::Context) {
+        const SHOWN: Duration = Duration::from_secs(4);
+        let Some((text, since)) = &self.notice else {
+            return;
+        };
+        let Some(left) = SHOWN.checked_sub(since.elapsed()) else {
+            self.notice = None;
+            return;
+        };
+        egui::Area::new(egui::Id::unique("notice"))
+            .anchor(Align2::CENTER_BOTTOM, vec2(116.0, -24.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::SURFACE_HOVER)
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .show(ui, |ui| ui.label(text));
+            });
+        ctx.request_repaint_after(left);
+    }
+}
+
 impl eframe::App for Launcher {
+    fn on_exit(&mut self) {
+        // Playtime so far of games that outlive the launcher.
+        for (id, handle) in std::mem::take(&mut self.running) {
+            self.library.record(id, handle.seconds());
+            self.unsaved = true;
+        }
+        if self.unsaved {
+            self.save();
+        }
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(exited) = self.done_rx.try_recv() {
-            self.running.retain(|&id| id != exited.id);
-            if let Some(game) = self.library.get_mut(exited.id) {
-                game.play_seconds += exited.seconds;
-                self.save();
+            self.running.retain(|r| r.0 != exited.id);
+            if self.stopping == Some(exited.id) {
+                self.stopping = None;
             }
+            self.library.record(exited.id, exited.seconds);
+            self.save();
+            if let Some(error) = exited.error {
+                let name = self.library.get(exited.id).map_or("", |g| &g.name);
+                self.error = Some(format!("Could not start {name}: {error}"));
+            }
+            if self.tucked_away && self.running.is_empty() {
+                self.tucked_away = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+        }
+        if std::mem::take(&mut self.minimize_first) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let requests = self.requests.iter().flat_map(Receiver::try_iter);
+        for request in requests.collect::<Vec<_>>() {
+            self.handle(request, ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && !self.running.is_empty()
+        {
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Keeps the time on screen of a running game moving.
+        if !self.running.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(30));
+        }
+        if self.unsaved && !ctx.text_edit_focused() && !ctx.input(|i| i.pointer.any_down()) {
+            self.save();
         }
         self.receive_covers();
         self.poll_update(ctx);
@@ -1327,6 +1955,12 @@ impl eframe::App for Launcher {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        self.navigate(ui.ctx());
         egui::Panel::left("sidebar")
             .resizable(false)
             .show_separator_line(false)
@@ -1342,6 +1976,7 @@ impl eframe::App for Launcher {
             }))
             .show(ui, |ui| self.content(ui));
         self.dialogs(ui.ctx());
+        self.notice(ui.ctx());
     }
 }
 
@@ -1366,8 +2001,25 @@ fn demo_library() -> Library {
         if let Some(game) = library.get_mut(id) {
             game.play_seconds = seconds;
             game.favorite = favorite;
+            game.status = [Status::Playing, Status::None, Status::Completed][i % 3];
             game.last_played = (seconds > 0).then(|| now.saturating_sub(i as u64 * 86_400));
         }
+    }
+    for (age, minutes) in [
+        (0, 75),
+        (1, 130),
+        (2, 40),
+        (4, 95),
+        (5, 160),
+        (6, 20),
+        (9, 110),
+        (12, 55),
+    ] {
+        library.sessions.push(library::Session {
+            game: 1,
+            started: now.saturating_sub(age * 86_400),
+            seconds: minutes * 60,
+        });
     }
     for (name, icon, members) in [
         ("Adventures", "swords", [1, 3, 8]),

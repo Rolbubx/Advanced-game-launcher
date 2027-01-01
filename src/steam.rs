@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 
 /// A game Steam has installed on this computer.
 #[derive(Clone, Debug, PartialEq)]
@@ -250,15 +251,32 @@ pub fn installed(root: &Path) -> Vec<Installed> {
 }
 
 /// Asks Steam to start a game, starting Steam itself if needed.
-pub fn start(app_id: u64) -> std::io::Result<std::process::Child> {
-    let opener = if cfg!(windows) {
+pub fn start(app_id: u64) -> std::io::Result<Child> {
+    open_uri(&format!("steam://rungameid/{app_id}"))
+}
+
+/// Opens an address with whatever program is registered for it.
+pub fn open_uri(uri: &str) -> std::io::Result<Child> {
+    if cfg!(windows) {
+        // Explorer misreads addresses with "=" or "," in them.
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", uri])
+            .spawn()
+    } else {
+        Command::new("xdg-open").arg(uri).spawn()
+    }
+}
+
+/// Shows a folder in the file manager.
+pub fn open_folder(dir: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
         "explorer"
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
-        .arg(format!("steam://rungameid/{app_id}"))
-        .spawn()
+    let mut child = Command::new(program).arg(dir).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Blocks while the game runs and returns how long that was.
@@ -266,7 +284,7 @@ pub fn start(app_id: u64) -> std::io::Result<std::process::Child> {
 /// Steam records a `Running` flag per app in the registry. A game that has not
 /// started within five minutes (an update, a cancelled launch) counts as zero.
 #[cfg(windows)]
-pub fn wait_until_closed(app_id: u64) -> u64 {
+pub fn wait_until_closed(app_id: u64, handle: &crate::process::Handle) -> u64 {
     use std::time::{Duration, Instant};
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
@@ -285,6 +303,7 @@ pub fn wait_until_closed(app_id: u64) -> u64 {
     }
     let started = Instant::now();
     while running() {
+        handle.set_seconds(started.elapsed().as_secs());
         std::thread::sleep(Duration::from_secs(2));
     }
     started.elapsed().as_secs()
@@ -292,7 +311,7 @@ pub fn wait_until_closed(app_id: u64) -> u64 {
 
 /// Steam's running flag is only available on Windows.
 #[cfg(not(windows))]
-pub fn wait_until_closed(_app_id: u64) -> u64 {
+pub fn wait_until_closed(_app_id: u64, _handle: &crate::process::Handle) -> u64 {
     0
 }
 

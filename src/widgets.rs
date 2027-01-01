@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::art::Cover;
-use crate::library::{Collection, Game, last_played_label};
+use crate::library::{Collection, Game, Status, last_played_label, playtime_label};
 use crate::theme::{self, display, regular, semibold};
 
 pub enum Action {
@@ -18,6 +18,18 @@ pub enum Action {
     /// Add a game to a library, or take it out.
     ToggleLibrary(u64, u64),
     Edit(u64),
+    SetStatus(u64, Status),
+    ToggleHidden(u64),
+    DesktopShortcut(u64),
+    OpenFolder(u64),
+    AskStop(u64),
+}
+
+/// What is known about a game that is being played.
+#[derive(Clone, Copy)]
+pub struct Running {
+    pub seconds: u64,
+    pub can_stop: bool,
 }
 
 fn hand(response: Response) -> Response {
@@ -41,13 +53,13 @@ pub fn primary_button(ui: &mut Ui, symbol: char, label: &str, size: Vec2) -> Res
         .ctx()
         .animate_bool(response.id, response.hovered() && enabled);
     let fill = if enabled {
-        theme::ACCENT.lerp_to_gamma(theme::ACCENT_HOVER, hover)
+        theme::accent().lerp_to_gamma(theme::accent_hover(), hover)
     } else {
         theme::SURFACE
     };
     let painter = ui.painter();
     if enabled {
-        let light = theme::ACCENT.gamma_multiply(0.25 + 0.3 * hover);
+        let light = theme::accent().gamma_multiply(0.25 + 0.3 * hover);
         theme::shadow(painter, rect, 12, light, 22);
     }
     painter.rect_filled(rect, 12, fill);
@@ -70,12 +82,18 @@ pub fn primary_button(ui: &mut Ui, symbol: char, label: &str, size: Vec2) -> Res
     hand(response)
 }
 
-pub fn nav_item(ui: &mut Ui, symbol: char, label: &str, count: usize, active: bool) -> Response {
+pub fn nav_item(
+    ui: &mut Ui,
+    symbol: char,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let hover = ui.ctx().animate_bool(response.id, response.hovered());
     let painter = ui.painter();
     if active {
-        painter.rect_filled(rect, 10, theme::ACCENT.gamma_multiply(0.18));
+        painter.rect_filled(rect, 10, theme::accent().gamma_multiply(0.18));
     } else {
         painter.rect_filled(rect, 10, theme::SURFACE.gamma_multiply(hover));
     }
@@ -84,7 +102,7 @@ pub fn nav_item(ui: &mut Ui, symbol: char, label: &str, count: usize, active: bo
     } else {
         theme::MUTED.lerp_to_gamma(theme::TEXT, hover)
     };
-    let tint = if active { theme::ACCENT_HOVER } else { color };
+    let tint = if active { theme::accent_hover() } else { color };
     theme::icon(
         painter,
         symbol,
@@ -103,13 +121,15 @@ pub fn nav_item(ui: &mut Ui, symbol: char, label: &str, count: usize, active: bo
         },
         color,
     );
-    painter.text(
-        rect.right_center() - vec2(12.0, 0.0),
-        Align2::RIGHT_CENTER,
-        count,
-        semibold(11.5),
-        theme::MUTED,
-    );
+    if let Some(count) = count {
+        painter.text(
+            rect.right_center() - vec2(12.0, 0.0),
+            Align2::RIGHT_CENTER,
+            count,
+            semibold(11.5),
+            theme::MUTED,
+        );
+    }
     hand(response)
 }
 
@@ -152,14 +172,20 @@ fn favorite_button(ui: &mut Ui, id: egui::Id, center: Pos2, favorite: bool) -> R
 }
 
 /// Large banner for the featured game.
-pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut Option<Action>) {
+pub fn hero(
+    ui: &mut Ui,
+    game: &Game,
+    art: &Cover,
+    running: Option<Running>,
+    action: &mut Option<Action>,
+) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 264.0), Sense::hover());
     let painter = ui.painter().clone();
     theme::shadow(&painter, rect, 18, Color32::from_black_alpha(150), 30);
     theme::image(&painter, rect, &art.texture, 18, 0.35);
 
     let left = rect.left() + 30.0;
-    let kicker = if running {
+    let kicker = if running.is_some() {
         "NOW PLAYING"
     } else if game.last_played.is_some() {
         "JUMP BACK IN"
@@ -184,7 +210,10 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
 
     let stats = [
         ("PLAYTIME", game.playtime_text()),
-        ("LAST PLAYED", last_played_label(game.last_played)),
+        match running {
+            Some(now) if now.seconds > 0 => ("THIS SESSION", playtime_label(now.seconds)),
+            _ => ("LAST PLAYED", last_played_label(game.last_played)),
+        },
     ];
     for (i, (label, value)) in stats.into_iter().enumerate() {
         let x = left + i as f32 * 150.0;
@@ -209,10 +238,25 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
     let response = ui.interact(button, id.with("play"), Sense::click());
     let hover = ui
         .ctx()
-        .animate_bool(response.id, response.hovered() && !running);
-    let ink = if running { Color32::WHITE } else { theme::BG };
-    if running {
-        painter.rect_filled(button, 13, Color32::from_black_alpha(130));
+        .animate_bool(response.id, response.hovered() && running.is_none());
+    let can_stop = running.is_some_and(|now| now.can_stop);
+    let ink = if running.is_some() {
+        Color32::WHITE
+    } else {
+        theme::BG
+    };
+    if running.is_some() {
+        let dark = if can_stop && response.hovered() {
+            190
+        } else {
+            130
+        };
+        painter.rect_filled(button, 13, Color32::from_black_alpha(dark));
+        if can_stop {
+            let square =
+                Rect::from_center_size(button.center() - vec2(30.0, 0.0), vec2(12.0, 12.0));
+            painter.rect_filled(square, 2, ink);
+        }
     } else {
         let light = Color32::from_white_alpha((20.0 + 40.0 * hover) as u8);
         theme::shadow(&painter, button, 13, light, 26);
@@ -221,14 +265,30 @@ pub fn hero(ui: &mut Ui, game: &Game, art: &Cover, running: bool, action: &mut O
         theme::play_shape(&painter, button.center() - vec2(30.0, 0.0), 14.0, ink);
     }
     painter.text(
-        button.center() + vec2(if running { 0.0 } else { 12.0 }, 0.0),
+        button.center()
+            + vec2(
+                if running.is_some() && !can_stop {
+                    0.0
+                } else {
+                    12.0
+                },
+                0.0,
+            ),
         Align2::CENTER_CENTER,
-        if running { "Running…" } else { "Play" },
+        match running {
+            Some(_) if can_stop => "Stop",
+            Some(_) => "Running…",
+            None => "Play",
+        },
         semibold(16.0),
         ink,
     );
     if hand(response).clicked() {
-        *action = Some(Action::Play(game.id));
+        *action = match running {
+            Some(_) if can_stop => Some(Action::AskStop(game.id)),
+            Some(_) => None,
+            None => Some(Action::Play(game.id)),
+        };
     }
 
     let center = pos2(button.right() + 29.0, button.center().y);
@@ -271,7 +331,7 @@ pub fn card(
         painter.rect_stroke(
             cover,
             14,
-            Stroke::new(2.0, theme::ACCENT_HOVER),
+            Stroke::new(2.0, theme::accent_hover()),
             StrokeKind::Outside,
         );
     }
@@ -291,7 +351,7 @@ pub fn card(
     }
 
     let (caption, color) = if running {
-        ("Running…".to_owned(), theme::ACCENT_HOVER)
+        ("Running…".to_owned(), theme::accent_hover())
     } else {
         (game.playtime_text(), theme::MUTED)
     };
@@ -302,6 +362,15 @@ pub fn card(
         regular(12.0),
         color,
     );
+    if game.status != Status::None {
+        painter.text(
+            pos2(rect.right() - 3.0, rect.top() + cover_h + 10.0),
+            Align2::RIGHT_TOP,
+            game.status.label(),
+            regular(12.0),
+            theme::accent_hover(),
+        );
+    }
 
     // Buttons drawn on top of the poster take the click before the card does.
     let mut clicked_button = false;
@@ -318,7 +387,7 @@ pub fn card(
         let play = ui.interact(area, response.id.with("play"), Sense::click());
         let radius = if play.hovered() { 29.0 } else { 26.0 };
         theme::shadow(&painter, area, 28, Color32::from_black_alpha(150), 24);
-        painter.circle_filled(center, radius, theme::ACCENT);
+        painter.circle_filled(center, radius, theme::accent());
         theme::play_shape(&painter, center + vec2(1.0, 0.0), 18.0, Color32::WHITE);
         if hand(play).clicked() {
             *action = Some(Action::Play(game.id));
@@ -358,8 +427,28 @@ pub fn card(
                 }
             });
         }
-        if game.steam_id.is_none() && ui.button("Edit game…").clicked() {
+        ui.menu_button("Status", |ui| {
+            for status in Status::ALL {
+                if ui
+                    .selectable_label(game.status == status, status.label())
+                    .clicked()
+                {
+                    *action = Some(Action::SetStatus(game.id, status));
+                }
+            }
+        });
+        if ui.button("Edit game…").clicked() {
             *action = Some(Action::Edit(game.id));
+        }
+        if cfg!(windows) && ui.button("Create desktop shortcut").clicked() {
+            *action = Some(Action::DesktopShortcut(game.id));
+        }
+        if game.folder().is_some() && ui.button("Open game folder").clicked() {
+            *action = Some(Action::OpenFolder(game.id));
+        }
+        let label = if game.hidden { "Unhide" } else { "Hide" };
+        if ui.button(label).clicked() {
+            *action = Some(Action::ToggleHidden(game.id));
         }
         if ui.button("Remove from launcher").clicked() {
             *action = Some(Action::AskRemove(game.id));

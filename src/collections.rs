@@ -73,7 +73,7 @@ impl Editor {
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(39.0), Sense::click());
                 let chosen = self.icon == name;
                 let fill = if chosen {
-                    theme::ACCENT
+                    theme::accent()
                 } else if response.hovered() {
                     theme::SURFACE_HOVER
                 } else {
