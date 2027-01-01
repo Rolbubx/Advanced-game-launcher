@@ -21,6 +21,7 @@ use crate::script::Browser;
 use crate::shortcuts;
 use crate::steam::Installed;
 use crate::theme::{self, display, regular, semibold};
+use crate::update::{self, Release};
 use crate::widgets::{self, Action, primary_button};
 
 const MIN_CARD_W: f32 = 160.0;
@@ -71,6 +72,15 @@ impl Sort {
             Self::Playtime => "Most played",
         }
     }
+}
+
+/// Where the self-update stands.
+enum Update {
+    Idle,
+    Checking(Receiver<Option<Release>>),
+    /// Waiting for the user to accept or decline.
+    Offered(Release),
+    Installing(Release, Receiver<Result<(), String>>),
 }
 
 #[derive(Default)]
@@ -203,6 +213,7 @@ pub struct Launcher {
     page: Option<u64>,
     store: Store,
     import: Option<ImportDialog>,
+    update: Update,
     /// Set while the first-start desktop question is open; the file that
     /// records the answer.
     welcome: Option<PathBuf>,
@@ -262,6 +273,7 @@ impl Launcher {
                     .map(|d| d.join("details")),
             ),
             import: None,
+            update: Update::Idle,
             welcome: None,
             scripts: file.as_deref().and_then(Path::parent).map_or_else(
                 || std::env::temp_dir().join("AdvancedGameLauncher"),
@@ -275,7 +287,102 @@ impl Launcher {
             done_rx,
         };
         launcher.add_shortcuts();
+        if !demo {
+            launcher.check_for_update(ctx);
+        }
         launcher
+    }
+
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        if !update::supported() {
+            return;
+        }
+        update::clean_up();
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // Being offline is no reason to bother anyone at startup.
+            let _ = tx.send(update::check().ok().flatten());
+            ctx.request_repaint();
+        });
+        self.update = Update::Checking(rx);
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        match &self.update {
+            Update::Checking(rx) => {
+                if let Ok(found) = rx.try_recv() {
+                    self.update = found.map_or(Update::Idle, Update::Offered);
+                }
+            }
+            Update::Installing(_, rx) => match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.update = Update::Idle;
+                    // The new version is already starting.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(e)) => {
+                    self.update = Update::Idle;
+                    self.error = Some(format!("The update failed: {e}"));
+                }
+                Err(_) => {}
+            },
+            Update::Idle | Update::Offered(_) => {}
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context, frame: Frame) {
+        // One question at a time.
+        if self.welcome.is_some() || self.add.is_some() || self.picker.is_some() {
+            return;
+        }
+        let (release, installing) = match &self.update {
+            Update::Offered(release) => (release.clone(), false),
+            Update::Installing(release, _) => (release.clone(), true),
+            Update::Idle | Update::Checking(_) => return,
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("update"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Update available").font(display(20.0)));
+                ui.label(format!(
+                    "Version {} is out. You have {}.",
+                    release.version,
+                    update::CURRENT
+                ));
+                ui.add_space(6.0);
+                if installing {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Downloading. The launcher will restart.");
+                    });
+                    return;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let size = vec2(150.0, 38.0);
+                    if primary_button(ui, icons::IMPORT, "Update now", size).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Later").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                let (tx, rx) = channel();
+                let (ctx, wanted) = (ctx.clone(), release.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(update::install(&wanted));
+                    ctx.request_repaint();
+                });
+                self.update = Update::Installing(release, rx);
+            }
+            Some(false) => self.update = Update::Idle,
+            None => {}
+        }
     }
 
     fn add_shortcuts(&mut self) {
@@ -795,6 +902,7 @@ impl Launcher {
             || self.picker.is_some()
             || self.import.is_some()
             || self.welcome.is_some()
+            || !matches!(self.update, Update::Idle | Update::Checking(_))
             || self.editor.is_some()
             || self.deleting_library.is_some();
         let escape = !modal_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1021,6 +1129,8 @@ impl Launcher {
             .corner_radius(16)
             .inner_margin(24);
 
+        self.update_dialog(ctx, dialog_frame);
+
         if let Some(marker) = self.welcome.clone() {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("welcome"))
@@ -1206,6 +1316,7 @@ impl eframe::App for Launcher {
             }
         }
         self.receive_covers();
+        self.poll_update(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         // While the cover dialog is open, a dropped file is a picture for it.
         if self.picker.is_none()

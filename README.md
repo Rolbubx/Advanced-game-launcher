@@ -4,6 +4,7 @@ A Windows game launcher written in Rust (egui/eframe).
 
 ## Features
 
+- Offers to update itself when a newer release is published on GitHub
 - Adds itself to the Start menu on first launch, and to the desktop if you like
 - Your own libraries, each with a name and an icon; a game can be in several
 - Custom games: launch a web page in the browser you choose, or run your own commands
@@ -30,7 +31,7 @@ A single web link opens in the browser you picked (default, Chrome, Edge, Firefo
 
 ## CI and releases
 
-Every push is checked, tested and built on Windows by GitHub Actions; the `.exe` is attached to the run as an artifact. Pushing a tag such as `v0.1.0` also publishes it as a GitHub release.
+Every push is checked, tested and built on Windows by GitHub Actions; the `.exe` is attached to the run as an artifact. To publish a release, set `version` in `Cargo.toml`, commit, then push a matching tag such as `v0.2.0`. Installed copies with an older version offer to update the next time they start.
 
 ## Build
 

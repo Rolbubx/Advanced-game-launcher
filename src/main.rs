@@ -16,6 +16,7 @@ mod script;
 mod shortcuts;
 mod steam;
 mod theme;
+mod update;
 mod widgets;
 
 use eframe::egui;
