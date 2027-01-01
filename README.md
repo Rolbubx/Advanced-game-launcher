@@ -1,6 +1,9 @@
 # Advanced Game Launcher
+
 A Windows game launcher written in Rust (egui/eframe).
+
 ## Features
+
 - Your own libraries, each with a name and an icon, listed in the sidebar
 - A page per game with its Steam description and system requirements
 - Import all or some of your installed Steam games, with their covers and playtime
